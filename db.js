@@ -1289,6 +1289,46 @@ async getActiveStakes() {
     return rows.map(r => ({ stake: Number(r.stake_amount), games: Number(r.games), wins: Number(r.wins) }));
   },
 
+  // every game ONE user joined, newest first (admin Manage User > Games), with a summary over all of them.
+  // result: won (completed game, amount_won > 0) | lost (completed, nothing won) | refunded (seat or game cancelled) | playing
+  async getAdminUserGames(userId, page = 1, pageSize = 10) {
+    const h = await historyPage(
+      `SELECT COUNT(*) AS n FROM bingo_participants bp WHERE bp.user_id = $1`,
+      `
+      SELECT bp.id, g.game_code, g.stake_amount, bp.amount_paid, bp.amount_won,
+             (SELECT COUNT(*)::int FROM bingo_participant_cards pc WHERE pc.participant_id = bp.id) AS cards,
+             CASE
+               WHEN bp.status IN ('refunded', 'cancelled') OR g.status = 'cancelled' THEN 'refunded'
+               WHEN g.status = 'completed' AND bp.amount_won > 0 THEN 'won'
+               WHEN g.status = 'completed' THEN 'lost'
+               ELSE 'playing'
+             END AS result,
+             to_char(COALESCE(g.started_at, bp.joined_at) AT TIME ZONE 'Africa/Addis_Ababa', 'DD Mon YYYY HH24:MI') AS when_text
+      FROM bingo_participants bp
+      JOIN bingo_games g ON g.id = bp.game_id
+      WHERE bp.user_id = $1
+      ORDER BY COALESCE(g.started_at, bp.joined_at) DESC, bp.id DESC
+      LIMIT $2 OFFSET $3
+      `,
+      [userId], page, pageSize
+    );
+    const { rows } = await pool.query(
+      `
+      SELECT COUNT(*) FILTER (WHERE g.status = 'completed' AND bp.status NOT IN ('refunded', 'cancelled'))::int AS played,
+             COUNT(*) FILTER (WHERE g.status = 'completed' AND bp.status NOT IN ('refunded', 'cancelled') AND bp.amount_won > 0)::int AS wins,
+             COALESCE(SUM(bp.amount_paid) FILTER (WHERE g.status = 'completed' AND bp.status NOT IN ('refunded', 'cancelled')), 0) AS staked,
+             COALESCE(SUM(bp.amount_won)  FILTER (WHERE g.status = 'completed' AND bp.status NOT IN ('refunded', 'cancelled')), 0) AS won
+      FROM bingo_participants bp
+      JOIN bingo_games g ON g.id = bp.game_id
+      WHERE bp.user_id = $1
+      `,
+      [userId]
+    );
+    const r = rows[0] || {};
+    h.summary = { played: Number(r.played || 0), wins: Number(r.wins || 0), staked: Number(r.staked || 0), won: Number(r.won || 0) };
+    return h;
+  },
+
   // when ONE user was last online: the newest of users.last_seen (bot / game app), the last game joined and the last
   // deposit / withdrawal request. The activity tables cover the time before last_seen was kept up to date.
   async getAdminUserLastActivity(userId) {

@@ -3009,7 +3009,10 @@ async function adminUserCard(user) {
     { text: `📥 Deposits${m ? ` (${m.depositCount})` : ""}`, callback_data: `admin_udep_${user.id}_1` },
     { text: `📤 Withdrawals${m ? ` (${m.withdrawCount})` : ""}`, callback_data: `admin_uwd_${user.id}_1` }
   ]);
-  keyboard.push([{ text: `🎁 Bonuses${m ? ` (${m.bonusCount})` : ""}`, callback_data: `admin_ubon_${user.id}_1` }]);
+  keyboard.push([
+    { text: `🎁 Bonuses${m ? ` (${m.bonusCount})` : ""}`, callback_data: `admin_ubon_${user.id}_1` },
+    { text: "🎮 Game details", callback_data: `admin_ugame_${user.id}_1` }
+  ]);
   keyboard.push([
     user.is_blocked
       ? { text: "✅ Unblock User", callback_data: `admin_unblock_user_${user.id}` }
@@ -3122,6 +3125,45 @@ async function adminUserBonusView(userId, page) {
   return { text, keyboard };
 }
 
+const ADM_GAME_PAGE = 10;
+const ADM_GAME_RESULT = { won: "🏆 Won", lost: "❌ Lost", refunded: "↩️ Refunded", playing: "⏳ In progress" };
+
+async function adminUserGamesView(userId, page) {
+  const h = await db.getAdminUserGames(userId, page, ADM_GAME_PAGE);
+  const u = await db.getUserByIdForAdmin(userId);
+  const s = h.summary;
+
+  let text = `🎮 *Game details*\n` +
+    `👤 ${mdEsc(u?.name || "User")} · \`${displayAccountNumber(u?.phone) || "—"}\`\n` +
+    `🎯 Played: *${s.played}* · 🏆 Won: *${s.wins}* · ❌ Lost: *${s.played - s.wins}*\n` +
+    `💸 Staked: *${admEtb(s.staked)}* ETB · 💰 Won: *${admEtb(s.won)}* ETB\n` +
+    `Page *${h.page}* of *${h.pages}* · ${h.total} total\n`;
+
+  if (!h.rows.length) {
+    text += `\nNo games yet.`;
+  } else {
+    h.rows.forEach((r, i) => {
+      const n = (h.page - 1) * h.pageSize + i + 1;
+      const cards = Number(r.cards) || 0;
+      text += `\n*${n}.* 🎯 Stake *${admEtb(r.stake_amount)} ETB*` +
+        (cards > 1 ? ` × ${cards} cards = ${admEtb(r.amount_paid)} ETB` : "") +
+        ` · ${ADM_GAME_RESULT[r.result] || r.result}` +
+        (r.result === "won" ? ` *${admEtb(r.amount_won)} ETB*` : "") + `\n`;
+      text += `    🕒 ${r.when_text}${r.game_code ? ` · \`${r.game_code}\`` : ""}\n`;
+    });
+  }
+
+  const nav = [];
+  if (h.page > 1) nav.push({ text: "⬅️ Previous", callback_data: `admin_ugame_${userId}_${h.page - 1}` });
+  if (h.page < h.pages) nav.push({ text: "Next ➡️", callback_data: `admin_ugame_${userId}_${h.page + 1}` });
+  const keyboard = [];
+  if (nav.length) keyboard.push(nav);
+  keyboard.push([{ text: "🎁 Bonuses", callback_data: `admin_ubon_${userId}_1` }]);
+  keyboard.push([{ text: "⬅️ Back to user", callback_data: `admin_uinfo_${userId}` }]);
+  keyboard.push([{ text: "🏠 Home", callback_data: "admin_home" }]);
+  return { text, keyboard };
+}
+
 async function adminMainOnly(ctx) {
   const admin = await db.getAdminByTelegramId(ctx.from.id);
   if (!admin || admin.admin_role !== "main") {
@@ -3145,12 +3187,14 @@ bot.callbackQuery(/^admin_uinfo_(\d+)$/, async (ctx) => {
   }
 });
 
-bot.callbackQuery(/^admin_(udep|uwd|ubon)_(\d+)_(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^admin_(udep|uwd|ubon|ugame)_(\d+)_(\d+)$/, async (ctx) => {
   try {
     await ctx.answerCallbackQuery();
     if (!(await adminMainOnly(ctx))) return;
     const v = ctx.match[1] === "ubon"
       ? await adminUserBonusView(Number(ctx.match[2]), Number(ctx.match[3]))
+      : ctx.match[1] === "ugame"
+      ? await adminUserGamesView(Number(ctx.match[2]), Number(ctx.match[3]))
       : await adminUserHistoryView(Number(ctx.match[2]), ctx.match[1] === "udep" ? "dep" : "wd", Number(ctx.match[3]));
     await respond("edit", ctx, v.text, { parse_mode: "Markdown", reply_markup: { inline_keyboard: v.keyboard } });
   } catch (e) {
