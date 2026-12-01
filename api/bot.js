@@ -2145,13 +2145,17 @@ async function bnList(ctx, admin, filter = "all", page = 0) {
   kb.push(BN_FILTERS.map(([k, label]) => ({
     text: (k === f ? "• " : "") + label, callback_data: `admin_bn_l_${k}_0`
   })));
-  for (const c of r.rows) kb.push([{ text: bnShort(c), callback_data: `admin_bn_v_${c.id}` }]);
+  for (const c of r.rows) {
+    if (c.code === GIFT_CODE) continue;   // internal "send bonus to a phone" campaign – managed by its own screen
+    kb.push([{ text: bnShort(c), callback_data: `admin_bn_v_${c.id}` }]);
+  }
   if (pages > 1) {
     const nav = [];
     if (r.page > 0) nav.push({ text: "⬅️ Prev", callback_data: `admin_bn_l_${f}_${r.page - 1}` });
     if (r.page < pages - 1) nav.push({ text: "Next ➡️", callback_data: `admin_bn_l_${f}_${r.page + 1}` });
     kb.push(nav);
   }
+  kb.push([{ text: "📱 Send bonus to a phone number", callback_data: "admin_bn_g" }]);
   kb.push([{ text: "➕ New bonus", callback_data: "admin_bn_n" }]);
   kb.push([{ text: "🏠 Home", callback_data: "admin_home" }]);
   await bnShow(ctx, text, { inline_keyboard: kb });
@@ -2422,8 +2426,189 @@ async function bnTextHook(ctx, telegramId, text) {
     if (/^\/cancel\b/i.test(text)) { await respond("reply", ctx, "❌ Cancelled."); return true; }
     return false; // any other command: drop the form, let the command run
   }
+  if (sess.flow === "gift") { await giftText(ctx, sess, text); return true; }
   await bnApplyAnswer(ctx, sess, text, false);
   return true;
+}
+
+// ---------------- send a bonus to one player by phone number ----------------
+// Bonuses → "📱 Send bonus to a phone number": phone → amount → Amharic message → English message → confirm.
+// The player must be registered, active and not blocked. The money goes to the player's Bonus wallet through
+// admin_send_bonus() (admin_send_bonus.sql), which writes financial_transactions + user_bonuses + ledger + wallet
+// in one database transaction; the form's request id makes it pay once even if Send is pressed twice.
+const GIFT_CODE = "ADMIN_GIFT";
+const GIFT_MAX = 100000;
+const GIFT_MSG_MAX = 1000;
+const GIFT_STEPS = ["phone", "amount", "am", "en"];
+const GIFT_NOTE = {
+  am: (amt) => `🎁 <b>${amt} ብር ቦነስ ተሰጥቶዎታል!</b>\nወደ ቦነስ ዋሌትዎ ገብቷል።`,
+  en: (amt) => `🎁 <b>You received a ${amt} ETB bonus!</b>\nIt has been added to your Bonus wallet.`
+};
+
+function giftStepNo(step) { return `<i>Step ${GIFT_STEPS.indexOf(step) + 1}/${GIFT_STEPS.length}</i>\n`; }
+
+function giftPromptText(step, a) {
+  const who = a.name ? `👤 <b>${htmlEsc(a.name)}</b> · 📱 <code>${htmlEsc(displayAccountNumber(a.phone))}</code>\n` : "";
+  const amt = a.amount != null ? `💵 <b>${bnFmt(a.amount)} ETB</b>\n` : "";
+  if (step === "phone") return giftStepNo(step) + "📱 Send the player's <b>phone number</b> (for example 0911223344).";
+  if (step === "amount") return giftStepNo(step) + who + `\n💵 How much bonus (ETB)? Send any amount, for example 50.`;
+  if (step === "am") return giftStepNo(step) + who + amt + `\n🇪🇹 Send the message in <b>Amharic</b> for the player, or press Skip.`;
+  return giftStepNo(step) + who + amt + `\n🇬🇧 Send the message in <b>English</b> for the player, or press Skip.`;
+}
+
+function giftPromptKb(step) {
+  const kb = [];
+  if (step === "am" || step === "en") kb.push([{ text: "⏭ Skip (no message)", callback_data: `admin_bn_gs_${step}` }]);
+  kb.push([{ text: "❌ Cancel", callback_data: "admin_bn_wx" }]);
+  return { inline_keyboard: kb };
+}
+
+async function giftStart(ctx, admin) {
+  await db.clearBonusAdminSession(admin.id);
+  const data = { rid: `${admin.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, a: {} };
+  await bnSave(admin.id, "gift", "phone", data);
+  await bnShow(ctx, "📱 <b>Send bonus to a phone number</b>\n\nThe player must be registered, active and not blocked.\n" +
+    "The bonus goes to the player's Bonus wallet. Send /cancel any time.\n\n" + giftPromptText("phone", data.a), giftPromptKb("phone"));
+}
+
+// why this account can't get a bonus ("" = it can)
+function giftUserProblems(u) {
+  const p = [];
+  if (!u.is_active) p.push("⛔ This account is <b>not active</b> (deactivated).");
+  if (u.is_blocked) p.push("🚫 This account is <b>blocked</b>.");
+  return p.join("\n");
+}
+
+// one answer for the current step (text = null means the Skip button)
+async function giftText(ctx, sess, text) {
+  const adminId = sess.admin_user_id;
+  const data = sess.data || {};
+  data.a = data.a || {};
+  const a = data.a;
+  const step = sess.step;
+  const again = (msg) => respond("reply", ctx, msg + "\nTry again, or press Cancel.", { parse_mode: "HTML", reply_markup: giftPromptKb(step) });
+  const next = async (nextStep) => {
+    await bnSave(adminId, "gift", nextStep, data);
+    return respond("reply", ctx, giftPromptText(nextStep, a), { parse_mode: "HTML", reply_markup: giftPromptKb(nextStep) });
+  };
+  try {
+    if (step === "confirm") return respond("reply", ctx, "Please press Send or Cancel on the summary above.");
+
+    if (step === "phone") {
+      if (text == null) return;
+      const digits = String(text).replace(/\D/g, "");
+      if (!/^\+?[\d\s\-()]+$/.test(String(text).trim()) || digits.length < 9 || digits.length > 15) {
+        return again("❌ That is not a phone number. Send it like 0911223344.");
+      }
+      const u = await db.getUserByPhoneAnyStatus(text);
+      if (!u) return again(`❌ No player is registered with <code>${htmlEsc(text)}</code>.`);
+      const problems = giftUserProblems(u);
+      if (problems) {
+        return again(`👤 <b>${htmlEsc(u.name || "—")}</b> · ID ${u.id} · 📱 <code>${htmlEsc(displayAccountNumber(u.phone))}</code>\n\n` +
+          problems + "\nA bonus can't be sent to this account.");
+      }
+      Object.assign(a, { userId: u.id, name: u.name, phone: u.phone });
+      return next("amount");
+    }
+
+    if (step === "amount") {
+      if (text == null) return;
+      const r = bnNum({ min: 0.01, max: GIFT_MAX })(text);
+      if (r.error) return again("❌ " + r.error);
+      a.amount = r.value;
+      return next("am");
+    }
+
+    if (step === "am" || step === "en") {
+      let msg = null;
+      if (text != null) {
+        msg = String(text).trim();
+        if (msg === "-" || /^none$/i.test(msg)) msg = null;
+        else if (msg.length > GIFT_MSG_MAX) return again(`❌ The message is too long (${msg.length} characters, at most ${GIFT_MSG_MAX}).`);
+      }
+      a[step] = msg;
+      if (step === "am") return next("en");
+
+      // summary
+      await bnSave(adminId, "gift", "confirm", data);
+      const L = [
+        "📱 <b>Send bonus – please check</b>", "",
+        `👤 Player: <b>${htmlEsc(a.name || "—")}</b> · ID ${a.userId}`,
+        `📱 Phone: <code>${htmlEsc(displayAccountNumber(a.phone))}</code>`,
+        `💵 Bonus: <b>${bnFmt(a.amount)} ETB</b> → Bonus wallet`, "",
+        `🇪🇹 Amharic message: ${a.am ? "\n" + htmlEsc(a.am) : "<i>none</i>"}`,
+        `🇬🇧 English message: ${a.en ? "\n" + htmlEsc(a.en) : "<i>none</i>"}`
+      ];
+      return respond("reply", ctx, L.join("\n"), {
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [
+          [{ text: `✅ Send ${bnFmt(a.amount)} ETB`, callback_data: "admin_bn_gy" }],
+          [{ text: "❌ Cancel", callback_data: "admin_bn_wx" }]
+        ] }
+      });
+    }
+    await db.clearBonusAdminSession(adminId);
+    return respond("reply", ctx, "This form expired. Open Bonuses again.");
+  } catch (err) {
+    console.error("gift bonus form error:", err);
+    return respond("reply", ctx, "❌ Something went wrong. Try again, or press Cancel.", { reply_markup: giftPromptKb(step) });
+  }
+}
+
+async function giftSend(ctx, admin) {
+  const sess = await db.getBonusAdminSession(ctx.from.id);
+  if (!sess || sess.flow !== "gift" || sess.step !== "confirm") return respond("reply", ctx, "This form expired. Open Bonuses again.");
+  const data = sess.data;
+  const a = data.a || {};
+  const doneKb = { inline_keyboard: [
+    [{ text: "📱 Send another bonus", callback_data: "admin_bn_g" }],
+    [{ text: "↩️ All bonuses", callback_data: "admin_bn" }, { text: "🏠 Home", callback_data: "admin_home" }]
+  ] };
+  // drop the Send button at once so a second tap does nothing (the request id also blocks a double payment)
+  try { await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }); } catch (_) {}
+
+  let r;
+  try {
+    r = await db.adminSendBonus(admin.id, a.userId, a.amount, a.am, a.en, data.rid);
+  } catch (err) {
+    const code = err && err.bonusAdmin;
+    let msg;
+    if (code === "GIFT_USER: not_registered") msg = "❌ This player is no longer registered.";
+    else if (code === "GIFT_USER: blocked") msg = "🚫 This account is <b>blocked</b> – the bonus was not sent.";
+    else if (code === "GIFT_USER: inactive") msg = "⛔ This account is <b>not active</b> – the bonus was not sent.";
+    else if (code === "NOT_INSTALLED") msg = "⚠️ Sending bonuses by phone is not installed yet. Run admin_send_bonus.sql in the database first.";
+    else if (code && code.startsWith("INVALID:")) msg = "❌ " + code.replace("INVALID: ", "");
+    else if (code) msg = "❌ " + htmlEsc(code);
+    else { console.error("admin send bonus error:", err); msg = "❌ Something went wrong – the bonus was not sent."; }
+    await db.clearBonusAdminSession(admin.id); bnHint.delete(admin.id);
+    return respond("reply", ctx, msg, { parse_mode: "HTML", reply_markup: doneKb });
+  }
+  await db.clearBonusAdminSession(admin.id); bnHint.delete(admin.id);
+
+  const amt = bnFmt(r.amount);
+  if (r.duplicate) {
+    return respond("reply", ctx, `ℹ️ This bonus (${amt} ETB to ${htmlEsc(r.name || "")}) was already sent.`, { parse_mode: "HTML", reply_markup: doneKb });
+  }
+  console.log(`[admin gift] admin ${admin.id} sent ${r.amount} ETB bonus to user ${r.user_id} (bonus ${r.bonus_id}, tx ${r.transaction_id})`);
+
+  // tell the player: the standard line in their language + the admin's message(s) that were written
+  const lang = r.language === "en" ? "en" : "am";
+  const parts = [GIFT_NOTE[lang](amt)];
+  if (a.am) parts.push(htmlEsc(a.am));
+  if (a.en) parts.push(htmlEsc(a.en));
+  let delivered = true;
+  try { await respond("send", r.telegram_id, parts.join("\n\n"), { parse_mode: "HTML" }); }
+  catch (e) { delivered = false; console.warn("gift bonus: message to player not delivered:", tgErrorText(e)); }
+
+  const L = [
+    `✅ <b>Sent ${amt} ETB bonus</b>`, "",
+    `👤 ${htmlEsc(r.name || "—")} · ID ${r.user_id} · 📱 <code>${htmlEsc(displayAccountNumber(r.phone))}</code>`,
+    `🎁 Player's Bonus wallet now: <b>${bnFmt(r.bonus_balance)} ETB</b>`,
+    delivered
+      ? `💬 Message delivered${a.am || a.en ? "" : " (standard notice only)"}.`
+      : "⚠️ The bonus was added, but Telegram did not deliver the message (the player may have blocked the bot)."
+  ];
+  return respond("reply", ctx, L.join("\n"), { parse_mode: "HTML", reply_markup: doneKb });
 }
 
 // ---------------- the single callback router ----------------
@@ -2572,6 +2757,13 @@ bot.callbackQuery(/^admin_bn(?:_.*)?$/, async (ctx) => {
         const c = await db.adminCreateBonusCampaign(admin.id, payload);
         return await bnShow(ctx, bnDetail(c, "✅ Created as an <b>inactive draft</b>. Press Activate to go live."), bnDetailKb(c));
       }
+      case "g": return await giftStart(ctx, admin);              // send bonus to a phone number
+      case "gs": {                                                // Skip (no message in that language)
+        const sess = await db.getBonusAdminSession(ctx.from.id);
+        if (!sess || sess.flow !== "gift" || sess.step !== parts[1]) return respond("reply", ctx, "This form expired. Open Bonuses again.");
+        return await giftText(ctx, sess, null);
+      }
+      case "gy": return await giftSend(ctx, admin);               // confirm
       case "wx": {
         await db.clearBonusAdminSession(admin.id); bnHint.delete(admin.id);
         return await bnShow(ctx, "❌ Cancelled.", { inline_keyboard: [[{ text: "↩️ All bonuses", callback_data: "admin_bn" }]] });
@@ -2876,7 +3068,7 @@ async function adminUserHistoryView(userId, kind, page) {
   return { text, keyboard };
 }
 
-const ADM_BONUS_SOURCE = { deposit: "📥 Deposit bonus", game_count: "🎮 Game bonus", signup: "🆕 Sign-up bonus" };
+const ADM_BONUS_SOURCE = { deposit: "📥 Deposit bonus", game_count: "🎮 Game bonus", signup: "🆕 Sign-up bonus", admin_gift: "📱 Sent by admin" };
 const ADM_WINDOW = { daily: "in a day", weekly: "in a week", monthly: "in a month" };
 
 async function adminUserBonusView(userId, page) {

@@ -2093,7 +2093,7 @@ async registerUser(telegramId, name, phone) {
       const { rows } = await pool.query(sql, params);
       return rows[0]?.result ?? null;
     } catch (err) {
-      const m = /(INVALID: [^\n]*|HAS_AWARDS:\d+|CAMPAIGN_NOT_FOUND|Only the main admin[^\n]*)/.exec(String(err.message || ""));
+      const m = /(INVALID: [^\n]*|HAS_AWARDS:\d+|CAMPAIGN_NOT_FOUND|GIFT_USER: \w+|Only the main admin[^\n]*)/.exec(String(err.message || ""));
       if (m) {
         const e = new Error(m[1]);
         e.bonusAdmin = m[1];
@@ -2134,6 +2134,31 @@ async registerUser(telegramId, name, phone) {
   },
   adminBonusCampaignLog(adminUserId, id, limit = 8) {
     return this.bonusAdminCall("SELECT public.admin_bonus_campaign_log($1::integer,$2::bigint,$3::integer) AS result", [adminUserId, id, limit]);
+  },
+
+  // ---------- admin: send a bonus to one player by phone (admin_send_bonus.sql) ----------
+  // the account with this phone whatever its status (the admin screen explains why it can't get a bonus);
+  // when several accounts match, the usable one (active, not blocked) comes first
+  async getUserByPhoneAnyStatus(phone) {
+    const match = phoneMatch("phone", phone);
+    if (!match) return null;
+    const { rows } = await pool.query(
+      `SELECT id, telegram_id, name, phone, is_active, is_blocked, is_admin, admin_role, language, created_at
+       FROM users
+       WHERE ${match.sql}
+       ORDER BY (is_active AND NOT is_blocked) DESC, is_active DESC, id DESC
+       LIMIT 1`,
+      [match.value]
+    );
+    return rows[0] || null;
+  },
+  // awards through award_bonus(): financial_transactions + user_bonuses + ledger_entries + bonus wallet together.
+  // requestId makes it idempotent (the same form can't pay twice).
+  adminSendBonus(adminUserId, userId, amount, messageAm, messageEn, requestId) {
+    return this.bonusAdminCall(
+      "SELECT public.admin_send_bonus($1::integer,$2::integer,$3::numeric,$4::text,$5::text,$6::text) AS result",
+      [adminUserId, userId, amount, messageAm || null, messageEn || null, requestId]
+    );
   },
 
   // wizard / edit conversation state (survives serverless cold starts)
