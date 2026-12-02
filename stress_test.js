@@ -63,7 +63,7 @@ const CONFIG = {
     offPeakPercent: envNum("LOADTEST_OFFPEAK_PERCENT", 5), // off-peak target = this % of the peak target
     jitterPercent: envNum("LOADTEST_JITTER_PERCENT", 5),   // slow +/- variation around the target
     targets: {                                             // stake amount -> players (off-peak: null = offPeakPercent of peak)
-      10: { peak: envNum("LOADTEST_ST10_PEAK", 300), offPeak: process.env.LOADTEST_ST10_OFFPEAK ? envNum("LOADTEST_ST10_OFFPEAK", 0) : null },
+      10: { peak: envNum("LOADTEST_ST10_PEAK", 100), offPeak: process.env.LOADTEST_ST10_OFFPEAK ? envNum("LOADTEST_ST10_OFFPEAK", 0) : null },
       5: { peak: envNum("LOADTEST_ST5_PEAK", 80), offPeak: process.env.LOADTEST_ST5_OFFPEAK ? envNum("LOADTEST_ST5_OFFPEAK", 0) : null },
     },
     idStart: envNum("LOADTEST_ID_START", 1),       // test accounts are idStart, idStart+1, ... (unless idsFile is set)
