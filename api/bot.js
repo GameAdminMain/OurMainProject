@@ -5036,6 +5036,141 @@ bot.callbackQuery(
   }
 );
 // ============================================================
+// EDIT ACCOUNT — KEEP CURRENT (name / number / balance)
+// The "✅ Keep Current" buttons keep the value and move on
+// to the next step, exactly like typing the same value.
+// ============================================================
+
+function isMobileAccountEdit(edit) {
+  return (
+    String(edit.paymentTypeName || "").trim().toLowerCase() === "mobile" ||
+    String(edit.paymentTypeAmharicName || "").trim() === "ሞባይል"
+  );
+}
+
+function adminAccountEditKeyboard(keepCallback) {
+  return {
+    inline_keyboard: [
+      [{ text: "✅ Keep Current", callback_data: keepCallback }],
+      [{ text: "❌ Cancel", callback_data: "admin_account_edit_cancel" }]
+    ]
+  };
+}
+
+bot.callbackQuery(
+  /^admin_account_edit_keep_(name|number|balance)_(\d+)$/,
+  async (ctx) => {
+
+    const admin =
+      await getCurrentAdmin(ctx);
+
+    if (!admin) {
+      return;
+    }
+
+    await answerCallback(ctx);
+
+    const field = ctx.match[1];
+    const accountId = Number(ctx.match[2]);
+
+    const edit =
+      pendingAdminAccountEdit[
+        admin.telegram_id
+      ];
+
+    // old button, or the edit was cancelled / already saved
+    if (
+      !edit ||
+      Number(edit.accountId) !== accountId
+    ) {
+      return respond("reply", ctx,
+        "⚠️ This edit has expired. Please press ✏️ Edit on the account again.",
+        { reply_markup: { inline_keyboard: [[{ text: "↩️ Back", callback_data: "admin_accounts" }]] } }
+      );
+    }
+
+    // a button from an earlier step pressed again: ignore it
+    const expectedStep = {
+      name: "account_name",
+      number: "account_number",
+      balance: "balance"
+    }[field];
+
+    if (edit.step !== expectedStep) {
+      return;
+    }
+
+    try {
+
+      if (field === "name") {
+
+        edit.accountName = edit.originalName;
+        edit.step = "account_number";
+
+        return await respond("edit", ctx,
+          "✏️ *EDIT PAYMENT ACCOUNT*\n\n" +
+          `👤 Name: *${edit.accountName}* (unchanged)\n\n` +
+          `📱 Current account number: \`${displayAccountNumber(edit.accountNumber)}\`\n\n` +
+          (
+            isMobileAccountEdit(edit)
+              ? "Enter the new *mobile account number*."
+              : "Enter the new *account number*."
+          ) +
+          "\nOr press *Keep Current* to leave it unchanged.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: adminAccountEditKeyboard(
+              `admin_account_edit_keep_number_${edit.accountId}`
+            )
+          }
+        );
+      }
+
+      if (field === "number") {
+
+        edit.accountNumber = edit.originalAccountNumber;
+        edit.step = "balance";
+
+        return await respond("edit", ctx,
+          "✏️ *EDIT PAYMENT ACCOUNT*\n\n" +
+          `👤 Name: *${edit.accountName}*\n` +
+          `📱 Account: \`${displayAccountNumber(edit.accountNumber)}\` (unchanged)\n\n` +
+          `💰 Current balance: *${edit.balance} ETB*\n\n` +
+          "Enter the new balance in ETB.\n" +
+          "Or press *Keep Current* to leave it unchanged.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: adminAccountEditKeyboard(
+              `admin_account_edit_keep_balance_${edit.accountId}`
+            )
+          }
+        );
+      }
+
+      // balance
+      edit.balance = edit.originalBalance;
+      edit.step = "confirm";
+
+      return await showAdminAccountEditConfirmation(
+        ctx,
+        edit
+      );
+
+    } catch (err) {
+
+      console.error(
+        "Edit payment account keep current error:",
+        err
+      );
+
+      return respond("reply", ctx,
+        "❌ Something went wrong. Please try again."
+      );
+    }
+  }
+);
+
+// ============================================================
 // EDIT ACCOUNT — CANCEL
 // ============================================================
 
