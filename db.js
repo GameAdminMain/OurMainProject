@@ -7535,6 +7535,63 @@ async approveDeposit(receipt, telegramId) {
   },
 
   /**
+   * Refund details of a cancelled game, one row per player (for the refund message the game server sends).
+   * Amounts come from the refund transactions that cancel_bingo_game() wrote (refund_stake() reverses every
+   * wallet the stake was taken from), so the wallet split is exactly what the player got back.
+   *
+   * @param {number} gameId
+   * @returns {Promise<Array<{user_id:number,telegram_id:string,language:string,game_code:string,
+   *   stake_amount:string,cards:number,card_ids:number[],refunded_total:string,main:string,play:string,bonus:string}>>}
+   */
+  async getGameRefundNotices(gameId) {
+    const game = toPositiveInteger(gameId, "gameId");
+
+    const { rows } = await pool.query(
+      `
+      WITH refunded AS (
+        SELECT bp.user_id, pc.id AS participant_card_id, pc.card_id, ft.id AS refund_tx_id
+        FROM public.bingo_participant_cards pc
+        JOIN public.bingo_participants bp ON bp.id = pc.participant_id
+        JOIN public.financial_transactions ft
+          ON ft.reversed_transaction_id = pc.transaction_id
+         AND ft.type = 'refund'
+         AND ft.user_id = bp.user_id
+        WHERE pc.game_id = $1::integer
+      ),
+      per_wallet AS (
+        SELECT r.user_id,
+               COALESCE(SUM(le.amount) FILTER (WHERE w.wallet_type = 'main'), 0)  AS main,
+               COALESCE(SUM(le.amount) FILTER (WHERE w.wallet_type = 'play'), 0)  AS play,
+               COALESCE(SUM(le.amount) FILTER (WHERE w.wallet_type = 'bonus'), 0) AS bonus,
+               COALESCE(SUM(le.amount), 0) AS refunded_total
+        FROM refunded r
+        JOIN public.ledger_entries le ON le.transaction_id = r.refund_tx_id
+        JOIN public.wallets w ON w.id = le.wallet_id AND w.user_id = r.user_id
+        GROUP BY r.user_id
+      ),
+      per_card AS (
+        SELECT user_id, COUNT(DISTINCT participant_card_id)::integer AS cards,
+               ARRAY_AGG(DISTINCT card_id ORDER BY card_id) AS card_ids
+        FROM refunded
+        GROUP BY user_id
+      )
+      SELECT u.id AS user_id, u.telegram_id::text AS telegram_id, COALESCE(u.language, 'am') AS language,
+             g.game_code, g.stake_amount, c.cards, c.card_ids,
+             p.refunded_total, p.main, p.play, p.bonus
+      FROM per_card c
+      JOIN per_wallet p ON p.user_id = c.user_id
+      JOIN public.users u ON u.id = c.user_id
+      JOIN public.bingo_games g ON g.id = $1::integer
+      WHERE p.refunded_total > 0
+      ORDER BY u.id
+      `,
+      [game]
+    );
+
+    return rows;
+  },
+
+  /**
    * Bonus wallet balance vs. the bonus awards that can actually be spent, per user.
    * place_stake() charges the Bonus wallet first and then requires every cent of it to be
    * covered by an ACTIVE, unexpired row in user_bonuses; otherwise it raises

@@ -31,6 +31,13 @@ const crypto=require('crypto');
   }catch(e){}
 })();
 
+// ─── TEST MODE (scripted number calls, LOCAL/STAGING ONLY - see test_mode.js) ───
+// Off unless BINGO_TEST_MODE=1. If that flag is set where it looks like production, the server logs an error and exits here.
+const testModeLib=require('./test_mode');
+const refundNotify=require('./refund_notify');
+const TEST_MODE=testModeLib.enforceAtStartup(process.env);
+const testScripts=TEST_MODE.enabled?testModeLib.createScriptStore():null;
+
 // Fair random pick for the number draw: an unbiased integer in [0, n) from the operating system's
 // cryptographic random generator (not Math.random, whose internal state can be reconstructed from its output).
 function randomIndex(n){
@@ -94,7 +101,7 @@ app.get('/health',(req,res)=>{
   if(!process.env.HEALTH_KEY||req.query.key!==process.env.HEALTH_KEY) return res.json({ok:true});
   res.json({ok:true,time:new Date().toISOString(),uptimeSeconds:Math.round(process.uptime()),node:process.version,
     stakesLoaded:STAKES.length,stakeList:STAKES.map(x=>({id:x.id,amount:x.amount,room:x.roomName||x.dbRoomId,showRoomPage:x.showRoomPage})),rooms:Object.keys(rooms).length,players:Object.keys(clients).length,
-    botTokenSet:!!BOT_TOKEN,unverifiedAuth:ALLOW_UNVERIFIED_AUTH});
+    botTokenSet:!!BOT_TOKEN,unverifiedAuth:ALLOW_UNVERIFIED_AUTH,testMode:TEST_MODE.enabled});
 });
 // ─── LIVE PLAYERS (admin dashboard "Live players") ───────────────
 // Only the data server may call this: it sends the shared secret LIVE_KEY (min 16 characters, set the SAME value on both
@@ -149,6 +156,7 @@ app.get(['/verify','/admin'],(req,res)=>res.redirect(302,CLIENT_URL+req.path+(re
 app.use(express.static(path.join(__dirname, 'public')));
 app.use('/audio', express.static(path.join(__dirname, 'audio')));
 app.use(express.json());
+if(TEST_MODE.enabled) testModeLib.mountRoutes(app,{key:TEST_MODE.key,store:testScripts,getCard:id=>getCard(id),stakeIds:()=>STAKES.map(s=>String(s.id))});
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -263,13 +271,23 @@ setInterval(runBonusExpiry,5*60*1000);
 // A bonus problem never touches winners' payouts: everything here is best-effort and only logged.
 let gameBonusWarned=false;
 async function sendTelegramText(chatId,text){
-  if(!BOT_TOKEN||!chatId) return;
+  if(!BOT_TOKEN||!chatId) return false;
   try{
     const r=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({chat_id:chatId,text}),signal:AbortSignal.timeout(8000)});
-    if(!r.ok) console.warn('Telegram sendMessage failed for',chatId,'HTTP',r.status);
-  }catch(e){ console.warn('Telegram sendMessage failed for',chatId+':',e.message); }
+    if(!r.ok){ console.warn('Telegram sendMessage failed for',chatId,'HTTP',r.status); return false; }
+    return true;
+  }catch(e){ console.warn('Telegram sendMessage failed for',chatId+':',e.message); return false; }
+}
+// After a refund (cancel_bingo_game) is committed: tell each refunded player in their language (refund_notify.js).
+// Fire and forget: it never delays, blocks or undoes the refund. Skipped when the call was a repeat (idempotent),
+// so a game is announced once, and Telegram IDs 1-300 (test bots) are never messaged.
+function notifyRefundedPlayers(gameId,result,reason){
+  if(!result||result.idempotent!==false||!(Number(result.refunded_cards)>0)) return;
+  refundNotify.notifyGameRefund({db:bingoDb,send:sendTelegramText,gameId,reason})
+    .then(r=>{ if(r.sent||r.failed) console.log(`📨 Refund messages for game ${result.game_code||gameId}: ${r.sent} sent, ${r.failed} failed, ${r.skipped} skipped`); })
+    .catch(e=>console.error('notifyRefundedPlayers:',e.message));
 }
 // urgent problems go to ALERT_CHAT_IDS (comma separated) or, when empty, every main admin (same rule as reconcile.js)
 async function alertAdmins(text){
@@ -904,6 +922,7 @@ async function recoverOrphanedGames({roomId=null,stakeId=null,minAgeSec=0,reason
     try{
       const r=await bingoDb.cancelBingoGame(g.id,reason);
       console.warn(`🧹 Cancelled unfinished game ${g.game_code} (${g.status}, ${g.age_seconds}s old, ${reason}): refunded ${r&&r.refunded_cards} cartela(s), ${r&&r.refunded_total} ETB`);
+      notifyRefundedPlayers(g.id,r,reason);
       cancelled++;
     }catch(e){
       console.error(`cancel_bingo_game(${g.id}) failed:`,e.message,e.message&&/cancel_bingo_game/.test(e.message)?'- install cancel_bingo_game.sql in the database':'');
@@ -985,6 +1004,8 @@ async function startGame(room){
     if(!ok) return;
   }
 
+  if(TEST_MODE.enabled) applyTestScript(room);   // test mode only: a scripted call order for this round (same for every player)
+
   // store the commitment + order + salt (write-once); a failure never stops the round but is logged loudly
   if(room.fair&&room.dbGameId){
     let saved=false;
@@ -1020,6 +1041,15 @@ async function startGame(room){
   room.takenCardIds=new Set();
   broadcastCardPool(room);
   broadcastLobby(); scheduleNextCall(room);
+}
+
+// TEST MODE only (never runs in production): replace this round's call order with the tester's script.
+// The script is a fixed order for the whole room; it does not look at players, cards or who would win.
+function applyTestScript(room){
+  const s=testScripts&&testScripts.take(room.stakeId);
+  if(!s) return;
+  room.fair=testModeLib.fairnessFor(testModeLib.buildOrder(s.numbers));
+  console.warn(`🧪 TEST MODE: game ${room.dbGameCode||room.dbGameId} (${room.stakeId}) uses a scripted call order, first: ${s.numbers.join(',')}${s.note?' - '+s.note:''}`);
 }
 
 function scheduleNextCall(room){
@@ -1162,6 +1192,7 @@ async function endGame(room, winners, customMsg, noWinner){
         const r=await bingoDb.cancelBingoGame(room.dbGameId,'no_winner');
         console.warn(`↩️ Game ${room.dbGameCode||room.dbGameId} ended with no winner: refunded ${r&&r.refunded_cards} cartela(s), ${r&&r.refunded_total} ETB`);
         forEachLimit(room.players.filter(p=>p.hasPaid),10,pushWallets).catch(()=>{});
+        notifyRefundedPlayers(room.dbGameId,r,'no_winner');
       }catch(e){
         console.error(`⚠️ Game ${room.dbGameCode||room.dbGameId} ended with no winner and could not be cancelled: ${e.message}. The game stays open and blocks this stake: install cancel_bingo_game.sql (adds cancel_bingo_game) and cancelBingoGame in db.js, or cancel it by hand.`);
       }
@@ -1861,4 +1892,5 @@ wss.on('connection',(ws,req)=>{
 server.listen(PORT,()=>{
   console.log(`\n🎱 ${APP_TITLE} on port ${PORT}\n`);
   console.log("🔒 Provably-fair draw: ON (proof is saved when each game starts)");
+  if(TEST_MODE.enabled) console.warn("🧪 TEST MODE IS ON: call orders can be scripted with /test/script. Never use this server for real players.");
 });
