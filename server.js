@@ -576,7 +576,7 @@ const EN_TEXT=[
 const AM_TEXT=[[/^Your account is inactive: you can watch games but cannot play\. Please contact support\.$/,()=>'መለያዎ ንቁ አይደለም፦ ጨዋታዎችን መመልከት ብቻ ይችላሉ። እባክዎ ድጋፍን ያነጋግሩ።']];
 function localizeMsg(ws,msg){
   if(!msg||typeof msg.message!=='string'||!['error','disqualified','claimTooLate'].includes(msg.type)) return msg;
-  const table=ws&&ws._lang==='en'?EN_TEXT:AM_TEXT;
+  const table=ws&&ws._lang==='am'?AM_TEXT:EN_TEXT;   // Amharic players get Amharic, everyone else English (the default)
   for(const [re,fn] of table){ const m=msg.message.match(re); if(m) return {...msg,message:fn(m)}; }
   return msg;
 }
@@ -1406,7 +1406,7 @@ wss.on('connection',(ws,req)=>{
             return;
           }
 
-          if(msg&&(msg.lang==='en'||msg.lang==='am')) ws._lang=msg.lang;   // the page's language (sent with every message)
+          if(msg&&['en','am','om','ti','so','aa'].includes(msg.lang)) ws._lang=msg.lang;   // the page's language (sent with every message)
           switch(msg.type){
 
             case 'telegramAuth':{

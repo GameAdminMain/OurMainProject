@@ -5711,11 +5711,12 @@ async function loadUserProfile(force=false){
 const LOBBY_LANG=(()=>{
   // ?lang= comes from the bot (the player's saved choice); it is remembered for visits without it
   let l=(new URLSearchParams(location.search).get('lang')||'').toLowerCase();
-  if(l==='am'||l==='en'){ try{localStorage.setItem('mesobLang',l);}catch(e){} return l; }
+  const OK=['en','am','om','ti','so','aa'];
+  if(OK.includes(l)){ try{localStorage.setItem('mesobLang',l);}catch(e){} return l; }
   try{ l=localStorage.getItem('mesobLang')||''; }catch(e){ l=''; }
-  return l==='en'?'en':'am';   // Amharic is the default
+  return OK.includes(l)?l:'en';   // English is the default
 })();
-const LOBBY_I18N=(window.MESOB_LANG||{})[LOBBY_LANG]||(window.MESOB_LANG||{}).am||(window.MESOB_LANG||{}).en||{};
+const LOBBY_I18N=Object.assign({},(window.MESOB_LANG||{}).en||{},(window.MESOB_LANG||{})[LOBBY_LANG]||{});   // a missing text falls back to English
 function T(k,...a){ const v=LOBBY_I18N[k]; return typeof v==='function'?v(...a):(v!==undefined?v:k); }
 try{ document.documentElement.lang=LOBBY_LANG; }catch(e){}
 function applyLobbyText(){
@@ -5746,11 +5747,15 @@ function showLobbyStatus(text,isError){
 let sessionReplaced=false;
 const SR_TEXT={
   am:{t:'ጨዋታው በሌላ መሣሪያ ተከፍቷል',x:'ይህ አካውንት በሌላ ስልክ ወይም ገጽ ላይ ተከፍቷል፤ በአንድ ጊዜ በአንድ ቦታ ብቻ መጫወት ይቻላል። ካርቴላዎችዎ እና ጨዋታዎ አልጠፉም።',p:'እዚህ ይጫወቱ',c:'ዝጋ'},
-  en:{t:'Opened on another device',x:'This account was opened on another phone or tab. You can play in one place at a time. Your cartelas and game are kept.',p:'Play here',c:'Close'}
+  en:{t:'Opened on another device',x:'This account was opened on another phone or tab. You can play in one place at a time. Your cartelas and game are kept.',p:'Play here',c:'Close'},
+  om:{t:'Meeshaa biraatiin banameera',x:'Herregni kun bilbila ykn fuula biraatiin banameera. Yeroo tokkotti bakka tokko qofatti taphachuu dandeessu. Kaartellaawwan fi taphni keessan hin badne.',p:'Asitti taphadhaa',c:'Cufi'},
+  ti:{t:'ኣብ ካልእ መሳርሒ ተኸፊቱ',x:'እዚ ኣካውንት ኣብ ካልእ ስልኪ ወይ ገጽ ተኸፊቱ ኣሎ። ኣብ ሓደ እዋን ኣብ ሓደ ቦታ ጥራይ ክትጻወቱ ትኽእሉ። ካርቴላታትኩምን ጸወታኹምን ኣይጠፍኡን።',p:'ኣብዚ ተጻወቱ',c:'ዕጸው'},
+  so:{t:'Qalab kale ayaa lagu furay',x:'Akoonkan waxaa lagu furay telefoon ama bog kale. Hal meel oo keliya ayaad ku ciyaari kartaa hal mar. Kartelladaada iyo ciyaartaadu way jiraan.',p:'Halkan ku ciyaar',c:'Xir'},
+  aa:{t:'Tamah kalih qaada le fakimtem',x:'Ta akoonti tamah kalih silkih hinnay page le fakimtem. Inki wakti inki addal yaanam teetit dudda. Ku kartellaa kee ku digir mabaditen.',p:'Akkel digir',c:'Alif'}
 };
 function showSessionReplaced(){
   sessionReplaced=true;
-  const L=SR_TEXT[LOBBY_LANG]||SR_TEXT.am, O=SR_TEXT[LOBBY_LANG==='en'?'am':'en'];
+  const L=SR_TEXT[LOBBY_LANG]||SR_TEXT.en, O=SR_TEXT[LOBBY_LANG==='en'?'am':'en'];
   const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.textContent=v||''; };
   set('srTitle',L.t); set('srText',L.x); set('srHereBtn',L.p); set('srCloseBtn',L.c);
   const o=document.getElementById('srOther'); if(o){ o.innerHTML=''; const b=document.createElement('b'); b.textContent=O.t; o.append(b,document.createElement('br'),O.x); }
@@ -7364,7 +7369,7 @@ function leaveAllScreens(){      // signed out by the server: drop every game / 
 let nrTimer=null, nrChecking=false;
 function nrText(lang){ const L=(window.MESOB_LANG||{})[lang]||{}; return L; }
 function showNotRegistered(){
-  const L=LOBBY_I18N, other=LOBBY_LANG==='am'?'en':'am', O=nrText(other);
+  const L=LOBBY_I18N, other=LOBBY_LANG==='en'?'am':'en', O=nrText(other);
   const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.innerHTML=v||''; };
   set('nrTitle',L.nrTitle); set('nrText',L.nrText); set('nrS1',L.nrS1); set('nrS2',L.nrS2); set('nrS3',L.nrS3); set('nrDone',L.nrDone);
   set('nrCheckBtn',L.nrCheck); set('nrBotBtn',L.nrBot);

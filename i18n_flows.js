@@ -59,6 +59,20 @@ const FLOWS = {
   stats_btn_wd: { en: "🏧 Withdrawals", am: "🏧 ወጪ" },
   stats_btn_tr: { en: "💸 Transfers", am: "💸 ዝውውር" },
   stats_btn_bn: { en: "🎁 Bonuses", am: "🎁 ቦነስ" },
+  stats_btn_gm: { en: "🎮 Game details", am: "🎮 የጨዋታ ዝርዝር" },
+  hist_gm_title: { en: "🎮 Game details", am: "🎮 የጨዋታ ዝርዝር" },
+  hist_gm_empty: { en: "You have not played any games yet.", am: "እስካሁን ምንም ጨዋታ አልተጫወቱም።" },
+  // s = { played, wins, lost, staked, won } (money already formatted) · HTML
+  hist_gm_summary: {
+    en: (s) => `🎯 Played: <b>${s.played}</b> · 🏆 Won: <b>${s.wins}</b> · ❌ Lost: <b>${s.lost}</b>\n💸 Total staked: <b>${s.staked} ETB</b>\n💰 Total won: <b>${s.won} ETB</b>`,
+    am: (s) => `🎯 የተጫወቱት: <b>${s.played}</b> · 🏆 ያሸነፉት: <b>${s.wins}</b> · ❌ የተሸነፉት: <b>${s.lost}</b>\n💸 ጠቅላላ ውርርድ: <b>${s.staked} ብር</b>\n💰 ጠቅላላ ያሸነፉት: <b>${s.won} ብር</b>`
+  },
+  hist_gm_won: { en: "Won", am: "አሸንፈዋል" },
+  hist_gm_lost: { en: "Lost", am: "ተሸንፈዋል" },
+  hist_gm_refunded: { en: "Refunded", am: "ተመልሷል" },
+  hist_gm_playing: { en: "In progress", am: "በመካሄድ ላይ" },
+  hist_gm_stake: { en: "Stake", am: "ውርርድ" },
+  hist_gm_cards: { en: "cartelas", am: "ካርቴላ" },
   hist_dep_title: { en: "💎 Deposits", am: "💎 ገቢ" },
   hist_wd_title: { en: "🏧 Withdrawals", am: "🏧 ወጪ" },
   hist_tr_title: { en: "💸 Transfers", am: "💸 ዝውውር" },

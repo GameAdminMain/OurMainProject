@@ -1,8 +1,8 @@
 'use strict';
 // ─── Refund messages ───
 // After cancel_bingo_game() refunds a game (no winner, or an unfinished game closed by the clean-up),
-// every refunded player gets ONE Telegram message with the details, in their own language (users.language,
-// 'en' = English, anything else = Amharic, the bot's default).
+// every refunded player gets ONE Telegram message with the details, in their own language (users.language:
+// en / am / om / ti / so / aa; anything else = English, the bot's default).
 // Everything here is best-effort: it runs after the refund is committed, never throws, and a failed send
 // is only logged. Telegram IDs 1-300 are the stress-test bot accounts and are never messaged.
 
@@ -41,12 +41,56 @@ const TEXT={
     cartelaWord:()=>'ካርቴላ',
     wallets:{main:'💰 ዋና ሂሳብ',play:'🎮 መጫወቻ ሂሳብ',bonus:'🎁 ቦነስ ሂሳብ'},
     footer:'ገንዘቡ ወደ ሂሳብዎ ተመልሷል። በሚቀጥለው ጨዋታ መልካም ዕድል! 🎱'
+  },
+  om:{
+    title:'↩️ Maallaqa deebi\'e: taphni keessan haqameera',
+    reason:{
+      no_winner:'Marsaa kana keessatti namni mo\'e hin jiru, kanaaf qabsiisni hundi deebi\'eera.',
+      other:'Taphni osoo hin xumuramin dhaabateera, kanaaf qabsiisni hundi deebi\'eera.'
+    },
+    game:'Tapha',stake:'Qabsiisa',cartelas:'Kaartellaawwan',refunded:'Kan deebi\'e',
+    cartelaWord:()=>'kaartellaa',
+    wallets:{main:'💰 Herrega Guddaa',play:'🎮 Herrega Taphaa',bonus:'🎁 Herrega Boonasii'},
+    footer:'Maallaqni herrega keessanitti deebi\'eera. Tapha itti aanu irratti carraa gaarii! 🎱'
+  },
+  ti:{
+    title:'↩️ ተመላሲ ገንዘብ: ጸወታኹም ተሰሪዙ',
+    reason:{
+      no_winner:'ኣብዚ ዙርያ ዝተዓወተ ስለዘይነበረ፡ ናይ ኩሎም ተጻወትቲ ውርርድ ተመሊሱ።',
+      other:'እቲ ጸወታ ከይተዛዘመ ስለዝቖመ፡ ናይ ኩሎም ተጻወትቲ ውርርድ ተመሊሱ።'
+    },
+    game:'ጸወታ',stake:'መጠን ውርርድ',cartelas:'ካርቴላታት',refunded:'ዝተመልሰ',
+    cartelaWord:()=>'ካርቴላ',
+    wallets:{main:'💰 ቀንዲ ሕሳብ',play:'🎮 ናይ ጸወታ ሕሳብ',bonus:'🎁 ናይ ቦነስ ሕሳብ'},
+    footer:'እቲ ገንዘብ ናብ ሕሳብኩም ተመሊሱ ኣሎ። ኣብ ዝቕጽል ጸወታ ጽቡቕ ዕድል! 🎱'
+  },
+  so:{
+    title:'↩️ Lacag celin: ciyaartaada waa la joojiyay',
+    reason:{
+      no_winner:'Wareegan qofna kuma guulaysan, sidaas darteed sharad kasta waa la celiyay.',
+      other:'Ciyaartu way istaagtay intaanay dhammaan, sidaas darteed sharad kasta waa la celiyay.'
+    },
+    game:'Ciyaar',stake:'Sharad',cartelas:'Kartellooyin',refunded:'La celiyay',
+    cartelaWord:n=>n===1?'kartello':'kartellooyin',
+    wallets:{main:'💰 Jeebka Weyn',play:'🎮 Jeebka Ciyaarta',bonus:'🎁 Jeebka Gunnada'},
+    footer:'Lacagtu horeba jeebkaaga ayay ku soo noqotay. Nasiib wanaagsan ciyaarta xigta! 🎱'
+  },
+  aa:{
+    title:'↩️ Lacag gacisime: ku digir bayisime',
+    reason:{
+      no_winner:'A gambo inki num mayaysewe, tohih inkih stake gacisime.',
+      other:'Digir dumaa sinam ma gaddaysiinnim, tohih inkih stake gacisime.'
+    },
+    game:'Digir',stake:'Stake',cartelas:'Kartellaa',refunded:'Gacisime',
+    cartelaWord:()=>'kartellaa',
+    wallets:{main:'💰 Gita Wallet',play:'🎮 Digir Wallet',bonus:'🎁 Boonas Wallet'},
+    footer:'Lacag ku wallet ad gacisime. Tan digir le meqe nasiib! 🎱'
   }
 };
 
 // row: one row of db.getGameRefundNotices(); reason: the cancel reason ('no_winner', 'stale_game', ...)
 function buildRefundMessage(row,reason){
-  const t=row&&row.language==='en'?TEXT.en:TEXT.am;
+  const t=(row&&TEXT[row.language])||TEXT.en;   // English is the default
   const cards=Number(row.cards)||0;
   const ids=Array.isArray(row.card_ids)?row.card_ids.filter(x=>x!=null):[];
   const lines=[

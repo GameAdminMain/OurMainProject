@@ -1,10 +1,11 @@
 /**
- * i18n.js - ALL bot texts in English (en) and Amharic (am).
+ * i18n.js - ALL bot texts. English (en) and Amharic (am) are written below; Afaan Oromo (om), Tigrinya (ti),
+ * Somali (so) and Afar (aa) live in i18n_om.js / i18n_ti.js / i18n_so.js / i18n_aa.js (same keys).
  *
- *   tr(lang, key, ...args)   lang = 'en' | 'am' | null.  English is the default
+ *   tr(lang, key, ...args)   lang = one of LANGS or null.  English is the default
  *                            (used when the user has not chosen a language, or a key has no translation).
  *
- * To translate a new screen: add a key below with both `en` and `am`
+ * To translate a new screen: add a key below with both `en` and `am` (and the same key in the other language files)
  * (a function if the text has values:  en: (n) => `Hello ${n}`), then use tr(lang, "key", value) in bot.js.
  * Admin screens are NOT translated on purpose - they stay English.
  *
@@ -16,6 +17,17 @@ const BOT_VERSION = String(process.env.BOT_VERSION || "").trim();
 const BOT_TITLE = BOT_VERSION ? `${BOT_NAME} ${BOT_VERSION}` : BOT_NAME;
 
 
+// languages a player can pick (users.language). Order = order of the buttons on the Language screen.
+const LANGS = ["en", "am", "om", "ti", "so", "aa"];
+const LANG_NAMES = { en: "English", am: "አማርኛ", om: "Afaan Oromoo", ti: "ትግርኛ", so: "Soomaali", aa: "Qafaraf" };
+// Optional env BOT_LANGUAGES=en,am,om,ti,so  -> only these are offered on the Language screen (English always is).
+// Use it to hide a language until a native speaker has reviewed it. A player who already chose a hidden one keeps it.
+const SHOWN_LANGS = (() => {
+  const want = String(process.env.BOT_LANGUAGES || "").split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (!want.length) return LANGS.slice();
+  return LANGS.filter((l) => l === "en" || want.includes(l));
+})();
+
 const I18N = {
   btn_play:      { en: "🎮 Play", am: "🎮 ተጫወት" },
   btn_balance:   { en: "💰 Balance", am: "💰 ቀሪ ሂሳብ" },
@@ -25,7 +37,7 @@ const I18N = {
   btn_transfer:  { en: "💸 Transfer", am: "💸 አስተላልፍ" },
   btn_support:   { en: "🆘 Support", am: "🆘 እርዳታ" },
   btn_pause:     { en: "⏸ Pause Account", am: "⏸ አካውንት አቁም" },
-  btn_language:  { en: "🌐 Language / ቋንቋ", am: "🌐 ቋንቋ / Language" },
+  btn_language:  { en: "🌐 Language / ቋንቋ", am: "🌐 ቋንቋ / Language" },   // other languages: see the language files
   btn_home:      { en: "🏠 Home", am: "🏠 መነሻ" },
   home_text: {
     en: (name) => `👋 Welcome to ${BOT_TITLE}, *${name}!* 🎱\n\nChoose an option below:`,
@@ -103,6 +115,15 @@ const I18N = {
     en: (name, phone) => `✅ *Registered successfully!*\n\nName: *${name}*\nPhone: ${phone}\n\nYou're all set! 🎱`,
     am: (name, phone) => `✅ *በተሳካ ሁኔታ ተመዝግበዋል!*\n\nስም፦ *${name}*\nስልክ፦ ${phone}\n\nሁሉም ዝግጁ ነው! 🎱`
   },
+  // feature restriction notices (bot.js restrictionText); name = the feature in the user's language
+  fr_sys_off: {
+    en: (name) => `⏸ ${name} is temporarily unavailable. Please try again later.`,
+    am: (name) => `⏸ ${name} ለጊዜው ተዘግቷል። እባክዎ ቆይተው ይሞክሩ።`
+  },
+  fr_user_off: {
+    en: (name) => `🚫 ${name} is restricted on your account. Please contact support.`,
+    am: (name) => `🚫 ${name} ለእርስዎ አካውንት ተገድቧል። እባክዎ ድጋፍን ያነጋግሩ።`
+  },
   reg_failed: {
     en: "❌ Registration failed. Please send /start and try again.",
     am: "❌ ምዝገባው አልተሳካም። እባክዎ /start ልከው እንደገና ይሞክሩ።"
@@ -111,11 +132,28 @@ const I18N = {
 
 Object.assign(I18N, require("./i18n_flows").FLOWS);   // deposit / withdraw / transfer / statistics ... texts live in i18n_flows.js
 
+// the other languages: each file exports (BOT_TITLE) => ({ key: text, ... }) with the same keys as above.
+// A key a file does not have falls back to English. Keys that bot.js adds itself (APPROVAL_TEXTS ...) are created here
+// and bot.js fills in their en / am.
+for (const code of ["om", "ti", "so", "aa"]) {
+  let table = {};
+  try { table = require("./i18n_" + code)(BOT_TITLE); }
+  catch (err) { console.error(`i18n: language file i18n_${code}.js could not be loaded:`, err.message); }
+  for (const [key, text] of Object.entries(table)) {
+    if (!I18N[key]) I18N[key] = {};
+    I18N[key][code] = text;
+  }
+}
+
+// lang: user's language code; anything unknown (or null) -> English
+function normLang(lang) { return LANGS.includes(lang) ? lang : "en"; }
+
 function tr(lang, key, ...args) {
   const e = I18N[key];
   if (!e) return key;
-  const v = (lang !== "en" && e.am !== undefined) ? e.am : e.en;   // Amharic is the default
+  const l = normLang(lang);
+  const v = e[l] !== undefined ? e[l] : (e.en !== undefined ? e.en : e.am);   // English is the default
   return typeof v === "function" ? v(...args) : v;
 }
 
-module.exports = { I18N, tr, BOT_NAME, BOT_VERSION, BOT_TITLE };
+module.exports = { I18N, tr, normLang, LANGS, SHOWN_LANGS, LANG_NAMES, BOT_NAME, BOT_VERSION, BOT_TITLE };
