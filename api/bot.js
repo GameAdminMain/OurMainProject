@@ -12,7 +12,7 @@
  */
 const { Bot, webhookCallback, session, InputFile } = require("grammy");
 
-const { I18N, tr, BOT_NAME, BOT_VERSION, BOT_TITLE } = require("../i18n");   // all texts live in i18n.js
+const { I18N, tr, normLang, LANGS, SHOWN_LANGS, LANG_NAMES, BOT_NAME, BOT_VERSION, BOT_TITLE } = require("../i18n");   // all texts live in i18n.js
 
 // language cache (5 minutes) so the menu does not add a database call every time
 const langCache = new Map();
@@ -45,7 +45,7 @@ async function getLang(telegramId) {
   return l;
 }
 function gameUrl(telegramId, lang) {
-  return `${GAME_URL}?tid=${telegramId}` + `&lang=${lang === "en" ? "en" : "am"}`;
+  return `${GAME_URL}?tid=${telegramId}` + `&lang=${normLang(lang)}`;
 }
 const db = require("../db");
 const {  processDeposit, extractInvoiceNumber } = require("../deposit");
@@ -80,29 +80,29 @@ function mdEsc(text) {
 // the checks below only give friendly early messages.
 // ============================================================
 const FR_FEATURES = {
-  d:  { key: "deposit",       en: "Deposit",                   am: "ገቢ (ዲፖዚት)" },
-  w:  { key: "withdraw",      en: "Withdraw",                  am: "ወጪ (ዊዝድሮዋል)" },
-  tm: { key: "transfer_main", en: "Transfer from Main wallet", am: "ከዋና ሂሳብ ማስተላለፍ" },
-  tp: { key: "transfer_play", en: "Transfer from Play wallet", am: "ከመጫወቻ ሂሳብ ማስተላለፍ" }
+  d:  { key: "deposit",       en: "Deposit",                   am: "ገቢ (ዲፖዚት)",
+        om: "Galchii (Deposit)", ti: "ኣታዊ (ዲፖዚት)", so: "Dhigasho (Deposit)", aa: "Galte (Deposit)" },
+  w:  { key: "withdraw",      en: "Withdraw",                  am: "ወጪ (ዊዝድሮዋል)",
+        om: "Baasii (Withdraw)", ti: "ወጻኢ (ዊዝድሮዋል)", so: "Lacag-bixis (Withdraw)", aa: "Mayso (Withdraw)" },
+  tm: { key: "transfer_main", en: "Transfer from Main wallet", am: "ከዋና ሂሳብ ማስተላለፍ",
+        om: "Herrega Guddaa irraa dabarsuu", ti: "ካብ ቀንዲ ሕሳብ ምስግጋር", so: "U wareejin Jeebka Weyn", aa: "Gita Wallet le maysa" },
+  tp: { key: "transfer_play", en: "Transfer from Play wallet", am: "ከመጫወቻ ሂሳብ ማስተላለፍ",
+        om: "Herrega Taphaa irraa dabarsuu", ti: "ካብ ናይ ጸወታ ሕሳብ ምስግጋር", so: "U wareejin Jeebka Ciyaarta", aa: "Digir Wallet le maysa" }
 };
 const FR_CODE_BY_KEY = Object.fromEntries(Object.entries(FR_FEATURES).map(([c, f]) => [f.key, c]));
 const FR_ACTION_BY_CODE = { d: "deposit", w: "withdraw", tm: "transfer_main", tp: "transfer_play", t: "transfer", a: "all" };
 
-function restrictionText(feature, scope, lang = "am") {
-  const f = FR_FEATURES[FR_CODE_BY_KEY[feature]] || { en: feature, am: feature };
-  if (lang === "en") {
-    return scope === "system"
-      ? `⏸ ${f.en} is temporarily unavailable. Please try again later.`
-      : `🚫 ${f.en} is restricted on your account. Please contact support.`;
-  }
-  return scope === "system"
-    ? `⏸ ${f.am} ለጊዜው ተዘግቷል። እባክዎ ቆይተው ይሞክሩ።`
-    : `🚫 ${f.am} ለእርስዎ አካውንት ተገድቧል። እባክዎ ድጋፍን ያነጋግሩ።`;
+// name of a restricted feature in the user's language (English when a language has no name for it)
+function frFeatureName(f, lang) { return (f && (f[normLang(lang)] || f.en)) || ""; }
+
+function restrictionText(feature, scope, lang = "en") {
+  const f = FR_FEATURES[FR_CODE_BY_KEY[feature]] || { en: feature };
+  return tr(lang, scope === "system" ? "fr_sys_off" : "fr_user_off", frFeatureName(f, lang));
 }
 
 // returns the message to show if this feature is blocked for this user, otherwise null.
 // If the check itself fails we return null: the database still enforces the rule.
-async function featureBlockedText(user, feature, lang = "am") {
+async function featureBlockedText(user, feature, lang = "en") {
   try {
     const st = await db.getFinancialStatus(user.id);
     if (st?.system?.[feature]?.enabled === false) return restrictionText(feature, "system", lang);
@@ -113,7 +113,7 @@ async function featureBlockedText(user, feature, lang = "am") {
   return null;
 }
 
-async function replyIfFeatureBlocked(ctx, user, feature, lang = "am") {
+async function replyIfFeatureBlocked(ctx, user, feature, lang = "en") {
   const text = await featureBlockedText(user, feature, lang);
   if (!text) return false;
   await respond("reply", ctx, text);
@@ -215,8 +215,8 @@ async function frNotifyUser(telegramId, changed, blocked) {
   const lang = await getLang(telegramId);
   const names = (changed || []).map((k) => {
     const f = FR_FEATURES[FR_CODE_BY_KEY[k]];
-    return (lang === "am" ? f?.am : f?.en) || k;
-  }).join(lang === "am" ? "፣ " : ", ");
+    return frFeatureName(f, lang) || k;
+  }).join(lang === "am" || lang === "ti" ? "፣ " : ", ");
   const text = tr(lang, blocked ? "fr_added" : "fr_removed", names);
   try {
     await respond("send", telegramId, text, { parse_mode: "Markdown" });
@@ -280,7 +280,7 @@ function clearPendingState(telegramId)
 // ============================================================
 // REGISTRATION: a new / unregistered user is asked to share the phone number (contact button) straight away
 // ============================================================
-function langHint(ctx) { return "am"; }   // Amharic is the default until the user picks a language
+function langHint(ctx) { return "en"; }   // English is the default until the user picks a language
 
 function contactKeyboard(lang) {
   return {
@@ -757,13 +757,14 @@ async function getCurrentAdmin(ctx)
 
 // ONE text for every "not allowed" case (not an admin, admin switched off, wrong admin role), in the user's language.
 // A button press gets it as a pop-up box; typed commands / text answers get it as a message.
-if (!I18N.not_authorized) I18N.not_authorized = {
+I18N.not_authorized = {
+  ...(I18N.not_authorized || {}),   // other languages come from the language files
   en: "⛔ You are not authorized to do this.",
   am: "⛔ ይህንን ለማድረግ ፈቃድ የለዎትም።"
 };
 
 async function denyAccess(ctx) {
-  let lang = "am";
+  let lang = "en";
   try { if (ctx?.from?.id) lang = await getLang(ctx.from.id); } catch (_) {}
   const text = tr(lang, "not_authorized");
   if (ctx?.callbackQuery && !(ctx.cbAnswered && ctx.cbAnswered())) {
@@ -1381,6 +1382,9 @@ async function showUserStatistics(ctx) {
               { text: await T(ctx, "stats_btn_bn"), callback_data: "us_bn_1" }
             ],
             [
+              { text: await T(ctx, "stats_btn_gm"), callback_data: "us_gm_1" }
+            ],
+            [
               {
                 text: await T(ctx, "btn_refresh"),
                 callback_data: "user_statistics"
@@ -1475,6 +1479,29 @@ const HIST_KINDS = {
       (String(r.status) !== "completed" ? ` ${histIcon(r.status)}` : "") + `\n` +
       `      👤 ${htmlEsc(r.other_name || "—")} · 📱 <code>${htmlEsc(displayAccountNumber(r.other_phone) || "—")}</code> · ${htmlEsc(r.when_text)}`
   },
+  // the player's own games (same query as admin Manage User > Game details): totals on top, 10 games per page
+  gm: {
+    titleKey: "hist_gm_title",
+    emptyKey: "hist_gm_empty",
+    load: async (tid, p) => {
+      const u = await db.getUserByTelegramId(tid);
+      if (!u) return { rows: [], total: 0, page: 1, pages: 1, pageSize: HIST_PAGE_SIZE, summary: { played: 0, wins: 0, staked: 0, won: 0 } };
+      return db.getAdminUserGames(u.id, p, HIST_PAGE_SIZE);
+    },
+    head: (h, lang) => tr(lang, "hist_gm_summary", {
+      played: h.summary.played, wins: h.summary.wins, lost: Math.max(0, h.summary.played - h.summary.wins),
+      staked: histMoney(h.summary.staked), won: histMoney(h.summary.won)
+    }) + "\n\n",
+    row: (r, n, lang) => {
+      const cards = Number(r.cards) || 0;
+      const icon = { won: "🏆", lost: "❌", refunded: "↩️", playing: "⏳" }[r.result] || "▫️";
+      return `<b>${n}.</b> ${icon} ${tr(lang, "hist_gm_" + (["won", "lost", "refunded", "playing"].includes(r.result) ? r.result : "playing"))}` +
+        (r.result === "won" ? ` <b>+${histMoney(r.amount_won)} ETB</b>` : "") + `\n` +
+        `      🎯 ${tr(lang, "hist_gm_stake")} <b>${histMoney(r.stake_amount)} ETB</b>` +
+        (cards > 1 ? ` × ${cards} ${tr(lang, "hist_gm_cards")} = <b>${histMoney(r.amount_paid)} ETB</b>` : "") + `\n` +
+        `      🕒 ${htmlEsc(r.when_text || "—")}` + (r.game_code ? ` · <code>${htmlEsc(r.game_code)}</code>` : "");
+    }
+  },
   bn: {
     titleKey: "hist_bn_title",
     emptyKey: "hist_bn_empty",
@@ -1516,6 +1543,7 @@ async function showHistory(ctx, kind, page) {
 
     const text =
       `<b>${tr(lang, cfg.titleKey)}</b>` + (h.total ? ` — ${h.total} ${tr(lang, "hist_total")} · ${tr(lang, "hist_page")} ${h.page}/${h.pages}` : "") + `\n\n` +
+      (cfg.head ? cfg.head(h, lang) : "") +
       extra +
       (lines.length ? lines.join("\n\n") : tr(lang, cfg.emptyKey));
 
@@ -1543,7 +1571,7 @@ async function showHistory(ctx, kind, page) {
   }
 }
 
-bot.callbackQuery(/^us_(dep|wd|tr|bn)_(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^us_(dep|wd|tr|bn|gm)_(\d+)$/, async (ctx) => {
   await answerCallback(ctx);
   clearPendingState(ctx.from.id);
   const user = await db.getUserByTelegramId(ctx.from.id);
@@ -1608,6 +1636,14 @@ bot.callbackQuery("user_home", async (ctx) => {
 // ============================================================
 // LANGUAGE
 // ============================================================
+// Language screen: one button per language (2 per row), the current one marked with ✅
+function languageButtons(current) {
+  const btns = SHOWN_LANGS.map((code) => ({ text: (code === current ? "✅ " : "") + LANG_NAMES[code], callback_data: "user_lang_" + code }));
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
+  return rows;
+}
+
 bot.callbackQuery("user_lang", async (ctx) => {
   await answerCallback(ctx);
   try {
@@ -1616,10 +1652,7 @@ bot.callbackQuery("user_lang", async (ctx) => {
       parse_mode: "Markdown",
       reply_markup: {
         inline_keyboard: [
-          [
-            { text: (lang === "am" ? "✅ " : "") + "አማርኛ", callback_data: "user_lang_am" },
-            { text: (lang === "en" ? "✅ " : "") + "English", callback_data: "user_lang_en" }
-          ],
+          ...languageButtons(lang),
           [{ text: tr(lang, "btn_home"), callback_data: "user_home" }]
         ]
       }
@@ -1629,7 +1662,7 @@ bot.callbackQuery("user_lang", async (ctx) => {
   }
 });
 
-bot.callbackQuery(/^user_lang_(am|en)$/, async (ctx) => {
+bot.callbackQuery(/^user_lang_(en|am|om|ti|so|aa)$/, async (ctx) => {
   const lang = ctx.match[1];
   try {
     const ok = await db.setUserLanguage(ctx.from.id, lang);
@@ -2442,7 +2475,11 @@ const GIFT_MSG_MAX = 1000;
 const GIFT_STEPS = ["phone", "amount", "am", "en"];
 const GIFT_NOTE = {
   am: (amt) => `🎁 <b>${amt} ብር ቦነስ ተሰጥቶዎታል!</b>\nወደ ቦነስ ዋሌትዎ ገብቷል።`,
-  en: (amt) => `🎁 <b>You received a ${amt} ETB bonus!</b>\nIt has been added to your Bonus wallet.`
+  en: (amt) => `🎁 <b>You received a ${amt} ETB bonus!</b>\nIt has been added to your Bonus wallet.`,
+  om: (amt) => `🎁 <b>Boonasii ${amt} ETB argattaniittu!</b>\nHerrega Boonasii keessanitti dabalameera.`,
+  ti: (amt) => `🎁 <b>${amt} ብር ቦነስ ተዋሂቡኩም!</b>\nናብ ናይ ቦነስ ሕሳብኩም ተወሲኹ ኣሎ።`,
+  so: (amt) => `🎁 <b>Waxaad heshay gunno ${amt} ETB ah!</b>\nWaxaa lagu daray Jeebkaaga Gunnada.`,
+  aa: (amt) => `🎁 <b>${amt} ETB boonas geyteh!</b>\nKu Boonas Wallet ad osissime.`
 };
 
 function giftStepNo(step) { return `<i>Step ${GIFT_STEPS.indexOf(step) + 1}/${GIFT_STEPS.length}</i>\n`; }
@@ -2592,8 +2629,8 @@ async function giftSend(ctx, admin) {
   console.log(`[admin gift] admin ${admin.id} sent ${r.amount} ETB bonus to user ${r.user_id} (bonus ${r.bonus_id}, tx ${r.transaction_id})`);
 
   // tell the player: the standard line in their language + the admin's message(s) that were written
-  const lang = r.language === "en" ? "en" : "am";
-  const parts = [GIFT_NOTE[lang](amt)];
+  const lang = normLang(r.language);
+  const parts = [(GIFT_NOTE[lang] || GIFT_NOTE.en)(amt)];
   if (a.am) parts.push(htmlEsc(a.am));
   if (a.en) parts.push(htmlEsc(a.en));
   let delivered = true;
@@ -3822,6 +3859,13 @@ bot.callbackQuery(
 
               [
                 {
+                  text: "🧾 Deposit & Withdrawal Status",
+                  callback_data: "admin_dw_table_stats"
+                }
+              ],
+
+              [
+                {
                   text: "🏠 Home",
                   callback_data: "admin_home"
                 }
@@ -3847,6 +3891,48 @@ bot.callbackQuery(
 
   }
 );
+// ============================================================
+// ADMIN: DEPOSIT & WITHDRAWAL STATUS (statistics menu)
+// callback: admin_dw_table_stats · deposits (deposits table + manual deposit requests) and withdrawals (withdrawals table)
+// ============================================================
+bot.callbackQuery("admin_dw_table_stats", async (ctx) => {
+  try {
+    await answerCallback(ctx);
+    const admin = await getCurrentAdminPermission(ctx, "statistics");
+    if (!admin) return;
+    const st = await db.getDepositWithdrawalTableStats();
+    const line = (icon, label, x) => `${icon} ${label}: <b>${histMoney(x.amount)} ETB</b> · ${x.count}` +
+      (x.unknown ? ` <i>(${x.unknown} without amount)</i>` : "") + `\n`;
+    const block = (title, x) =>
+      `${title}\n` +
+      line("🤖", "Automatically approved", x.auto) +
+      `<i>Manual</i>\n` +
+      line("⏳", "Pending", x.pending) +
+      line("✅", "Approved", x.approved) +
+      line("❌", "Rejected", x.rejected);
+    const now = regShortWhen(new Date());
+    await respond("edit", ctx,
+      `🧾 <b>Deposit &amp; Withdrawal Status</b>\n` +
+      `<i>Amount · count · test accounts (TG 1–300) excluded · ${now} Ethiopia time</i>\n\n` +
+      block("💎 <b>Deposits</b> (deposits + manual requests)", st.deposits) + `\n` +
+      block("🏧 <b>Withdrawals</b>", st.withdrawals),
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Refresh", callback_data: "admin_dw_table_stats" }],
+            [{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }, { text: "🏠 Home", callback_data: "admin_home" }]
+          ]
+        }
+      }
+    );
+  } catch (err) {
+    if (/message is not modified/i.test(String(err.message))) return;
+    console.error("Deposit/withdrawal status error:", err);
+    await respond("reply", ctx, "❌ Could not load the deposit and withdrawal status.");
+  }
+});
+
 // ============================================================
 // ADMIN: REGISTERED USERS LIST (statistics menu)
 // callback: admin_reg_users_<page>  · 5 users per page, newest registration first
@@ -5601,10 +5687,7 @@ async function showLanguageCommand(ctx) {
       parse_mode: "Markdown",
       reply_markup: {
         inline_keyboard: [
-          [
-            { text: (lang === "am" ? "✅ " : "") + "አማርኛ", callback_data: "user_lang_am" },
-            { text: (lang === "en" ? "✅ " : "") + "English", callback_data: "user_lang_en" }
-          ],
+          ...languageButtons(lang),
           [{ text: tr(lang, "btn_home"), callback_data: "user_home" }]
         ]
       }
@@ -9629,14 +9712,22 @@ const APPROVAL_TEXTS = {
     am: (amount, account, bal) => `✅ *የወጪ ጥያቄዎ ጸድቋል!*\n\n💰 መጠን፦ *${amount} ETB*\n📱 አካውንት፦ \`${account}\`\n\n⏳ ገንዘቡ በቅርቡ ወደ አካውንትዎ ይላካል።\n💰 አዲሱ ቀሪ ሂሳብ፦ *${bal} ETB*`
   }
 };
-for (const [k, v] of Object.entries(APPROVAL_TEXTS)) if (!I18N[k]) I18N[k] = v;
+for (const [k, v] of Object.entries(APPROVAL_TEXTS)) I18N[k] = { ...(I18N[k] || {}), ...v };   // other languages come from the language files
 
 // reasons a deposit admin can pick when rejecting (shown to the player in their language); ✍️ lets the admin type one
 const DEPOSIT_REJECT_REASONS = [
-  { en: "The money did not arrive in our account.", am: "ገንዘቡ ወደ አካውንታችን አልደረሰም።" },
-  { en: "The amount or reference does not match.", am: "መጠኑ ወይም የግብይት ቁጥሩ አይዛመድም።" },
-  { en: "This reference was already used.", am: "ይህ የግብይት ቁጥር ከዚህ በፊት ጥቅም ላይ ውሏል።" },
-  { en: "Suspicious or invalid reference.", am: "አጠራጣሪ ወይም ትክክል ያልሆነ የግብይት ቁጥር።" }
+  { en: "The money did not arrive in our account.", am: "ገንዘቡ ወደ አካውንታችን አልደረሰም።",
+    om: "Maallaqni herrega keenya hin geenye.", ti: "እቲ ገንዘብ ናብ ሕሳብና ኣይበጽሐን።",
+    so: "Lacagtu ma soo gaarin akoonkayaga.", aa: "Lacag ni akoonti mafinna." },
+  { en: "The amount or reference does not match.", am: "መጠኑ ወይም የግብይት ቁጥሩ አይዛመድም።",
+    om: "Hammi ykn lakkoofsi daldalaa wal hin simu.", ti: "እቲ መጠን ወይ ቁጽሪ ልውውጥ ኣይሰማማዕን።",
+    so: "Lacagta ama lambarka macaamilka isma waafaqsana.", aa: "Lacag manga hinnay transaction lakkoofsa ma ittaalle." },
+  { en: "This reference was already used.", am: "ይህ የግብይት ቁጥር ከዚህ በፊት ጥቅም ላይ ውሏል።",
+    om: "Lakkoofsi daldalaa kun duraan itti fayyadameera.", ti: "እዚ ቁጽሪ ልውውጥ ቅድሚ ሕጂ ተጠቒምሉ እዩ።",
+    so: "Lambarkan macaamilka hore ayaa loo isticmaalay.", aa: "A transaction lakkoofsa duma xiqsiisime." },
+  { en: "Suspicious or invalid reference.", am: "አጠራጣሪ ወይም ትክክል ያልሆነ የግብይት ቁጥር።",
+    om: "Lakkoofsa daldalaa shakkisiisaa ykn sirrii hin taane.", ti: "ዘጠራጥር ወይ ቅኑዕ ዘይኮነ ቁጽሪ ልውውጥ።",
+    so: "Lambar macaamil laga shakiyo ama aan sax ahayn.", aa: "Shakki le hinnay meqe hinna transaction lakkoofsa." }
 ];
 
 const APPROVAL_MODE_LABEL = { auto: "🤖 Automatic", manual: "👤 Manual" };
@@ -10043,7 +10134,7 @@ async function finishManualReject(ctx, admin, id, reason, mode) {
     try {
       const uLang = await getLang(r.user.telegramId);
       await respond("send", r.user.telegramId,
-        tr(uLang, "dep_rejected_user", r.request.reference, mdEsc(uLang === "en" ? reason.en : reason.am)),
+        tr(uLang, "dep_rejected_user", r.request.reference, mdEsc(reason[normLang(uLang)] || reason.en)),
         { parse_mode: "Markdown" });
     } catch (e) { console.error("deposit rejected user message error:", e); }
   } catch (err) {
@@ -12830,7 +12921,7 @@ bot.callbackQuery(
 
       try {
 
-        const userLang = user.language === "en" ? "en" : "am";
+        const userLang = normLang(user.language);
         const userText = broadcastTextFor(draft, userLang);
 
         const replyMarkup =
@@ -13101,7 +13192,7 @@ bot.callbackQuery(
 
     try {
 
-      const userLang = (await getLang(telegramId).catch(() => "am")) === "en" ? "en" : "am";
+      const userLang = normLang(await getLang(telegramId).catch(() => "en"));
       const userText = broadcastTextFor(draft, userLang);
 
       const replyMarkup =
