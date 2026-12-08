@@ -13615,7 +13615,11 @@ bot.catch((err) => {console.error("Telegram bot error:", err.error); });
 // With WEBHOOK_SECRET set, a request without the right header is answered 401 and never reaches the bot, so nobody
 // who only knows the URL can send fake updates (for example "from" an admin).
 // The variable may be written WEBHOOK_SECRET or webhook_secret on Railway (names are case-sensitive).
-// bot_server.js loads this file once per Telegram bot and sets the right token and secret for each one.
+// TWO BOTS: this line looks like it only reads the first secret, but bot_server.js loads this file twice:
+//   1st load: BOT_TOKEN = first bot's token,  WEBHOOK_SECRET = webhook_secret   -> webhook /api/bot
+//   2nd load: BOT_TOKEN = BOT_TOKEN2,          WEBHOOK_SECRET = webhook_secret2  -> webhook /api/bot2
+// So each bot gets its own copy of this code with its own token and its own secret (no change needed here).
+// If webhook_secret2 is not set, the second bot uses webhook_secret.
 const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || process.env.webhook_secret || "").trim();
 if (!WEBHOOK_SECRET) {
   console.error("❌ WEBHOOK_SECRET is not set: anyone who knows the webhook URL can send fake Telegram updates. " +
