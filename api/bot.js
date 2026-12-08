@@ -13614,10 +13614,14 @@ bot.catch((err) => {console.error("Telegram bot error:", err.error); });
 // Telegram sends the secret you give to setWebhook(secret_token) in the header X-Telegram-Bot-Api-Secret-Token.
 // With WEBHOOK_SECRET set, a request without the right header is answered 401 and never reaches the bot, so nobody
 // who only knows the URL can send fake updates (for example "from" an admin).
-const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || "").trim();
+// The variable may be written WEBHOOK_SECRET or webhook_secret on Railway (names are case-sensitive).
+// bot_server.js loads this file once per Telegram bot and sets the right token and secret for each one.
+const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || process.env.webhook_secret || "").trim();
 if (!WEBHOOK_SECRET) {
   console.error("❌ WEBHOOK_SECRET is not set: anyone who knows the webhook URL can send fake Telegram updates. " +
     "Set WEBHOOK_SECRET and register the webhook with the same secret_token.");
+} else if (!/^[A-Za-z0-9_-]{1,256}$/.test(WEBHOOK_SECRET)) {
+  console.error("❌ WEBHOOK_SECRET may only contain A-Z, a-z, 0-9, _ and - (1-256 characters); Telegram will refuse it.");
 }
 module.exports = webhookCallback(bot, "http", {
   timeoutMilliseconds: 30000,
