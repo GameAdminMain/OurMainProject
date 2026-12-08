@@ -150,6 +150,9 @@ async function safeRollback(client) {
 // Admin money restrictions (see financial_restrictions.sql)
 // The database raises  FEATURE_DISABLED:<feature>:<system|user>  when an action is blocked.
 // ------------------------------------------------------------
+// languages a player can choose (codes stored in users.language); English is the default
+const USER_LANGUAGES = require("./i18n").LANGS;
+
 const FINANCIAL_FEATURES = ["deposit", "withdraw", "transfer_main", "transfer_play"];
 
 function parseFeatureDisabled(err) {
@@ -1556,7 +1559,8 @@ async registerUser(telegramId, name, phone) {
         is_active,
         is_admin,
         is_blocked,
-        last_seen
+        last_seen,
+        language
       )
       VALUES (
         $1,
@@ -1565,7 +1569,8 @@ async registerUser(telegramId, name, phone) {
         TRUE,
         FALSE,
         FALSE,
-        NOW()
+        NOW(),
+        'en'
       )
       RETURNING *
       `,
@@ -2004,20 +2009,20 @@ async registerUser(telegramId, name, phone) {
     return rows[0]?.result || null;
   },
 
-  // ---------- player language (user_language.sql) ----------
-  // returns 'am' | 'en' | null (not chosen, or the column is not installed yet)
+  // ---------- player language (user_language.sql + user_language_more.sql) ----------
+  // returns one of USER_LANGUAGES; English is the default (not chosen, unknown, or the column is not installed yet)
   async getUserLanguage(telegramId) {
     try {
       const { rows } = await pool.query("SELECT language FROM users WHERE telegram_id = $1", [telegramId]);
       const l = rows[0]?.language;
-      return l === "en" ? "en" : "am";   // Amharic is the default
+      return USER_LANGUAGES.includes(l) ? l : "en";
     } catch (_) {
-      return "am";
+      return "en";
     }
   },
 
   async setUserLanguage(telegramId, lang) {
-    if (lang !== "am" && lang !== "en") return false;
+    if (!USER_LANGUAGES.includes(lang)) return false;
     const { rowCount } = await pool.query("UPDATE users SET language = $2 WHERE telegram_id = $1", [telegramId, lang]);
     return rowCount > 0;
   },
@@ -2065,6 +2070,56 @@ async registerUser(telegramId, name, phone) {
       [d, Math.max(1, Math.min(25, Number(limit) || 10))]
     );
     return rows;
+  },
+
+  // ---------- admin: deposit / withdrawal status (Statistics > Deposit & Withdrawal Status) ----------
+  // Deposits: deposits table + manual deposit requests (manual_deposit_requests: pending / rejected).
+  // Withdrawals: withdrawals table only. Test bot accounts (telegram_id 1-300) are left out.
+  //   auto approved   = approved row with approved_by_id NULL (the bot approved it)
+  //   manual approved = approved row with approved_by_id set (an admin approved it; an approved manual
+  //                     request becomes such a deposits row, so it is not counted twice)
+  //   manual pending  = status pending / processing (+ pending manual deposit requests)
+  //   manual rejected = status rejected (+ rejected manual deposit requests)
+  // Manual requests use the amount the player said they sent (requested_amount, else amount); requests
+  // with no amount at all are counted, and their number is returned as "unknown".
+  // deposits: approved = 'completed';  withdrawals: approved = 'approved'.
+  async getDepositWithdrawalTableStats() {
+    await ensureApprovalSchema();   // manual_deposit_requests (+ requested_amount) exists
+    const REAL = `JOIN users u ON u.id = x.user_id WHERE u.telegram_id NOT BETWEEN 1 AND 300`;
+    const part = (table, okStatus) => `
+      SELECT
+        COUNT(*) FILTER (WHERE x.status = '${okStatus}' AND x.approved_by_id IS NULL)::int                  AS auto_n,
+        COALESCE(SUM(x.amount) FILTER (WHERE x.status = '${okStatus}' AND x.approved_by_id IS NULL), 0)     AS auto_a,
+        COUNT(*) FILTER (WHERE x.status IN ('pending', 'processing'))::int                                AS pending_n,
+        COALESCE(SUM(x.amount) FILTER (WHERE x.status IN ('pending', 'processing')), 0)                   AS pending_a,
+        COUNT(*) FILTER (WHERE x.status = '${okStatus}' AND x.approved_by_id IS NOT NULL)::int              AS approved_n,
+        COALESCE(SUM(x.amount) FILTER (WHERE x.status = '${okStatus}' AND x.approved_by_id IS NOT NULL), 0) AS approved_a,
+        COUNT(*) FILTER (WHERE x.status = 'rejected')::int                                                AS rejected_n,
+        COALESCE(SUM(x.amount) FILTER (WHERE x.status = 'rejected'), 0)                                   AS rejected_a
+      FROM ${table} x ${REAL}`;
+    const MDR = `
+      SELECT
+        COUNT(*) FILTER (WHERE x.status = 'pending')::int                                                 AS pending_n,
+        COALESCE(SUM(COALESCE(x.requested_amount, x.amount)) FILTER (WHERE x.status = 'pending'), 0)      AS pending_a,
+        COUNT(*) FILTER (WHERE x.status = 'pending' AND COALESCE(x.requested_amount, x.amount) IS NULL)::int  AS pending_unknown,
+        COUNT(*) FILTER (WHERE x.status = 'rejected')::int                                                AS rejected_n,
+        COALESCE(SUM(COALESCE(x.requested_amount, x.amount)) FILTER (WHERE x.status = 'rejected'), 0)     AS rejected_a,
+        COUNT(*) FILTER (WHERE x.status = 'rejected' AND COALESCE(x.requested_amount, x.amount) IS NULL)::int AS rejected_unknown
+      FROM manual_deposit_requests x ${REAL}`;
+    const [d, m, w] = await Promise.all([
+      pool.query(part("deposits", "completed")),
+      pool.query(MDR),
+      pool.query(part("withdrawals", "approved"))
+    ]);
+    const fix = (r = {}, q = {}) => ({
+      auto:     { amount: Number(r.auto_a || 0), count: Number(r.auto_n || 0) },
+      pending:  { amount: Number(r.pending_a || 0) + Number(q.pending_a || 0), count: Number(r.pending_n || 0) + Number(q.pending_n || 0),
+                  unknown: Number(q.pending_unknown || 0) },
+      approved: { amount: Number(r.approved_a || 0), count: Number(r.approved_n || 0) },
+      rejected: { amount: Number(r.rejected_a || 0) + Number(q.rejected_a || 0), count: Number(r.rejected_n || 0) + Number(q.rejected_n || 0),
+                  unknown: Number(q.rejected_unknown || 0) }
+    });
+    return { deposits: fix(d.rows[0], m.rows[0]), withdrawals: fix(w.rows[0]) };
   },
 
   // ---------- admin: registered users list (newest first, paged) ----------
@@ -7575,7 +7630,7 @@ async approveDeposit(receipt, telegramId) {
         FROM refunded
         GROUP BY user_id
       )
-      SELECT u.id AS user_id, u.telegram_id::text AS telegram_id, COALESCE(u.language, 'am') AS language,
+      SELECT u.id AS user_id, u.telegram_id::text AS telegram_id, COALESCE(u.language, 'en') AS language,
              g.game_code, g.stake_amount, c.cards, c.card_ids,
              p.refunded_total, p.main, p.play, p.bonus
       FROM per_card c
