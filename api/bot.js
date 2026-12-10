@@ -1886,8 +1886,9 @@ if (admin && admin.admin_role === "main") {
 
 }
 
-// Statistics admin = dashboard button only
+// Statistics admin = Statistics menu (read-only screens; every handler there checks the "statistics" permission) + dashboard
 else if (admin && admin.admin_role === "statistics") {
+    keyboard.push([{ text: "📊 Statistics", callback_data: "admin_statistics_menu" }]);
     keyboard.push([{ text: "📊 Open dashboard", web_app: { url: `${GAME_URL.replace(/\/+$/, "")}/admin.html` } }]);
 }
 
