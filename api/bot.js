@@ -4297,13 +4297,17 @@ if (!admin) {
         `👥 *Users*\n` +
         `🟢 Active Users: *${stats.activeUsers}*\n` +
         `⚪ Inactive Users: *${stats.inactiveUsers}*\n` +
-        `🔴 Blocked Users: *${stats.blockedUsers}*\n\n` +
+        `🔴 Blocked Users: *${stats.blockedUsers}*` +
 
-        `👑 Main Admin: *${stats.mainAdmin}*\n` +
-        `📊 Statistics Admin: *${stats.statisticsAdmin}*\n` +
-        `💸 Withdrawal Admin: *${stats.withdrawalAdmin}*\n` +
-        `📢 Broadcast Admin: *${stats.broadcastAdmin}*\n` +
-        `📥 Deposit Admin: *${stats.depositAdmin}*`;
+        // the admin counts are shown to the main admin only
+        (admin.admin_role === "main"
+          ? `\n\n` +
+            `👑 Main Admin: *${stats.mainAdmin}*\n` +
+            `📊 Statistics Admin: *${stats.statisticsAdmin}*\n` +
+            `💸 Withdrawal Admin: *${stats.withdrawalAdmin}*\n` +
+            `📢 Broadcast Admin: *${stats.broadcastAdmin}*\n` +
+            `📥 Deposit Admin: *${stats.depositAdmin}*`
+          : "");
 
 
       await respond("reply", ctx, 
