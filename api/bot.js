@@ -3214,6 +3214,7 @@ async function adminUserCard(user) {
       : { text: "🚫 Block User", callback_data: `admin_block_user_${user.id}` }
   ]);
   if (user.is_admin !== true) keyboard.push([{ text: "💳 Money Restrictions", callback_data: `fr_u_${user.id}` }]);
+  keyboard.push([{ text: "🔄 Refresh", callback_data: `admin_uinfo_${user.id}` }]);   // same card again, updated in place
   keyboard.push([{ text: "👤 Manage Another User", callback_data: "admin_manage_user" }]);
   keyboard.push([{ text: "🏠 Home", callback_data: "admin_home" }]);
   keyboard.push([{ text: "❌ Close", callback_data: "admin_manage_user_cancel" }]);
