@@ -243,6 +243,7 @@ const pendingAdminRoleSearch = new Map();
 const pendingBroadcastRecipient = new Map();
 const pendingTransfer = {};
 const pendingRemovedAccountSearch = new Map(); // admin telegramId -> expiry (ms)
+const pendingNameChange = new Map();           // player telegramId -> expiry (ms): waiting for the new name (Statistics > tap name)
 
 // ============================================================
 // CLEAR USER STATE
@@ -257,6 +258,7 @@ function clearPendingState(telegramId)
   delete pendingAdminReject[telegramId];
   delete pendingAdminAccount[telegramId];
   pendingRemovedAccountSearch.delete(telegramId);
+  pendingNameChange.delete(telegramId);
   pendingDepositAmount.delete(String(telegramId));
   pendingDepositReason.delete(String(telegramId));
   pendingManualDepositRef.delete(String(telegramId));
@@ -390,7 +392,7 @@ bot.use(async (ctx, next) => {
       // Normal messages / commands
       return respond("reply", ctx, "🚫 Your account has been blocked. Please contact support.");
     }
-    if (user) db.touchUserLastSeen(telegramId).catch(e => console.error("touchUserLastSeen:", e.message));
+    if (user) db.touchUserLastSeen(telegramId, ctx.from?.username ?? null).catch(e => console.error("touchUserLastSeen:", e.message));
     // Not registered yet (private chat, a message or a button): ask for the phone number first.
     if (!user && ctx.chat?.type === "private" && (ctx.message || ctx.callbackQuery) && !ctx.message?.contact) {
       const existing = await db.getUserByTelegramIdIncludingInactive(telegramId);   // a paused account is a registered account
@@ -1330,7 +1332,102 @@ function normalizePaymentAccountNumber(accountNumber, paymentTypeName, paymentTy
 // USER STATISTICS
 // ============================================================
 
-async function showUserStatistics(ctx) {
+// ============================================================
+// CHANGE NAME: the player taps their name on the Statistics screen.
+// The name there is a link to this bot "?start=chname" -> /start chname -> "Change your name?" Yes / No
+// -> the player types the new name -> checked + saved -> confirmation, then the Statistics screen again.
+// ============================================================
+const NAME_CHANGE_PAYLOAD = "chname";
+const NAME_CHANGE_TTL_MS = 10 * 60 * 1000;
+const PLAYER_NAME_MIN = 2;
+const PLAYER_NAME_MAX = 30;                 // same limit as names taken from Telegram (telegramDisplayName)
+const STATS_NAME_TOKEN = "\u2063NAME\u2063";   // placeholder for the name inside stats_text, swapped for the link
+
+function nameChangeLink(ctx) {
+  const u = ctx.me && ctx.me.username;      // the bot that got this update (bot 1 or bot 2)
+  return u ? `https://t.me/${u}?start=${NAME_CHANGE_PAYLOAD}` : null;
+}
+
+// returns { name } (cleaned) or { error: i18n key }. Not accepted: empty, numbers only, symbols only (no letter at all).
+function checkPlayerName(raw) {
+  const name = String(raw || "").replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2060-\u2064\ufeff]/g, "").replace(/\s+/g, " ").trim();
+  if (!name) return { error: "name_err_empty" };
+  if (/^[\p{N}\s]+$/u.test(name)) return { error: "name_err_digits" };
+  if (!/\p{L}/u.test(name)) return { error: "name_err_special" };
+  const len = [...name].length;
+  if (len < PLAYER_NAME_MIN || len > PLAYER_NAME_MAX) return { error: "name_err_length" };
+  return { name };
+}
+
+async function askNameChange(ctx, user, mode = "reply") {
+  const lang = await getLang(ctx.from.id);
+  return respond(mode, ctx, tr(lang, "name_change_ask", mdEsc(user.name || "—")), {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: [[
+      { text: tr(lang, "name_btn_yes"), callback_data: "us_name_yes" },
+      { text: tr(lang, "name_btn_no"), callback_data: "us_name_no" }
+    ]] }
+  });
+}
+
+bot.callbackQuery("us_name_yes", async (ctx) => {
+  await answerCallback(ctx);
+  const telegramId = ctx.from.id;
+  const user = await db.getUserByTelegramId(telegramId);
+  if (!user) return respond("reply", ctx, await T(ctx, "start_first"));
+  clearPendingState(telegramId);
+  pendingNameChange.set(telegramId, Date.now() + NAME_CHANGE_TTL_MS);
+  const lang = await getLang(telegramId);
+  await respond("edit", ctx, tr(lang, "name_enter", PLAYER_NAME_MIN, PLAYER_NAME_MAX), {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: [[{ text: tr(lang, "name_btn_cancel"), callback_data: "us_name_no" }]] }
+  });
+});
+
+bot.callbackQuery("us_name_no", async (ctx) => {
+  await answerCallback(ctx);
+  clearPendingState(ctx.from.id);
+  await showUserStatistics(ctx);
+});
+
+// called first from the single message:text handler; true = the message was the new name (handled here)
+async function nameChangeTextHook(ctx, telegramId, text) {
+  const until = pendingNameChange.get(telegramId);
+  if (!until) return false;
+  if (Date.now() > until) { pendingNameChange.delete(telegramId); return false; }
+
+  if (text.startsWith("/")) {               // a command ends the name change
+    pendingNameChange.delete(telegramId);
+    if (text.toLowerCase() !== "/cancel") return false;
+    await respond("reply", ctx, await T(ctx, "name_cancelled"));
+    await showUserStatistics(ctx, "reply");
+    return true;
+  }
+
+  const check = checkPlayerName(text);
+  if (check.error) {                        // keep waiting for a valid name
+    pendingNameChange.set(telegramId, Date.now() + NAME_CHANGE_TTL_MS);
+    await respond("reply", ctx, await T(ctx, check.error, PLAYER_NAME_MIN, PLAYER_NAME_MAX), { parse_mode: "Markdown" });
+    return true;
+  }
+
+  const user = await db.getUserByTelegramId(telegramId);
+  pendingNameChange.delete(telegramId);
+  if (!user) return false;
+
+  if (check.name === user.name) {
+    await respond("reply", ctx, await T(ctx, "name_same", mdEsc(check.name)), { parse_mode: "Markdown" });
+  } else {
+    const updated = await db.updateUserName(telegramId, check.name);
+    if (!updated) { await respond("reply", ctx, await T(ctx, "err_generic")); return true; }
+    await respond("reply", ctx, await T(ctx, "name_changed", mdEsc(updated.name)), { parse_mode: "Markdown" });
+  }
+  await showUserStatistics(ctx, "reply");   // the screen again, with the new name
+  return true;
+}
+
+// mode "edit" = replace the message a button was pressed on; "reply" = send a new message
+async function showUserStatistics(ctx, mode = "edit") {
 
   const telegramId = ctx.from.id;
 
@@ -1354,20 +1451,24 @@ async function showUserStatistics(ctx) {
       );
     }
 
-    const message =
+    let message =
       await T(ctx, "stats_text", {
         ...stats,
         // shown at the top of the screen (already Markdown-escaped)
-        name: mdEsc(user.name || "—"),
+        name: STATS_NAME_TOKEN,
         phone: mdEsc(displayAccountNumber(user.phone) || "—"),
         registered: user.created_at ? mdEsc(bnWhen(user.created_at)) : "—",
         active: user.is_active !== false,
         blocked: user.is_blocked === true
       });
 
-      
+    // the name is a link: tapping it asks "Do you want to change your name?" (see CHANGE NAME above)
+    const nameLink = nameChangeLink(ctx);
+    const linkText = String(user.name || "—").replace(/[_*`\[\]\\()]/g, " ").replace(/\s+/g, " ").trim() || "—";
+    const nameMd = nameLink ? `[${linkText} ✏️](${nameLink})` : `*${mdEsc(user.name || "—")}*`;
+    message = message.replace(`*${STATS_NAME_TOKEN}*`, nameMd).split(STATS_NAME_TOKEN).join(nameMd);
 
-    await respond("edit", ctx, 
+    await respond(mode, ctx, 
       message,
       {
         parse_mode: "Markdown",
@@ -2995,6 +3096,7 @@ async function adminUserCard(user) {
     `👤 *USER FOUND*\n\n` +
     `👤 Name: *${mdEsc(user.name || "Unknown")}*\n` +
     `📱 Phone: \`${displayAccountNumber(user.phone) || "Not available"}\`\n` +
+    `🔗 Username: ${user.telegram_username ? mdEsc("@" + user.telegram_username) : "none"}\n` +
     `📅 Registered: ${user.created_at ? `*${bnWhen(user.created_at)}* (${admAgo(user.created_at)})` : "not available"}\n` +
     `🔐 Blocked: ${user.is_blocked ? "🚫 Yes" : "✅ No"}\n` +
     `📌 Status: ${user.is_active ? "🟢 Active" : "⚪ Inactive"}\n` +
@@ -5524,6 +5626,11 @@ if (existing) {
     );
   }
 
+  // the player tapped their name on the Statistics screen (link ?start=chname)
+  if (String(ctx.match || "").trim() === NAME_CHANGE_PAYLOAD) {
+    return await askNameChange(ctx, existing);
+  }
+
   return await showHome(
     ctx,
     existing,
@@ -5580,7 +5687,7 @@ bot.on("message:contact", async (ctx) => {
     }
 
     const phone = contact.phone_number;
-    const result = await db.registerUser(telegramId, telegramDisplayName(ctx.from), phone);
+    const result = await db.registerUser(telegramId, telegramDisplayName(ctx.from), phone, ctx.from?.username || null);
 
     if (result.status === "banned") {
       return respond("reply", ctx, tr(lang, "reg_blocked"), { reply_markup: { remove_keyboard: true } });
@@ -10253,6 +10360,7 @@ bot.on(
           ctx.message.text || ""
         ).trim();
 
+      if (await nameChangeTextHook(ctx, telegramId, text)) return;   // Statistics > tap name > new name
       if (await removedAccountSearchHook(ctx, telegramId, text)) return;
       if (await refLookup.textHook(ctx, telegramId, text)) return;
       if (await depositAmountTextHook(ctx, telegramId, text)) return;

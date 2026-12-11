@@ -60,6 +60,28 @@ const FLOWS = {
   stats_btn_tr: { en: "💸 Transfers", am: "💸 ዝውውር" },
   stats_btn_bn: { en: "🎁 Bonuses", am: "🎁 ቦነስ" },
   stats_btn_gm: { en: "🎮 Game details", am: "🎮 የጨዋታ ዝርዝር" },
+  // change name: the player taps their name on the Statistics screen
+  name_change_ask: {
+    en: (n) => `✏️ *Change your name?*\n\nCurrent name: *${n}*\n\nDo you want to change your name?`,
+    am: (n) => `✏️ *ስምዎን መቀየር ይፈልጋሉ?*\n\nአሁን ያለው ስም: *${n}*\n\nስምዎን መቀየር ይፈልጋሉ?`
+  },
+  name_btn_yes: { en: "✅ Yes, change", am: "✅ አዎ፣ ቀይር" },
+  name_btn_no: { en: "❌ No", am: "❌ አይ" },
+  name_btn_cancel: { en: "❌ Cancel", am: "❌ ሰርዝ" },
+  name_enter: {
+    en: (min, max) => `✏️ Please type your new name and send it.\n\n• ${min}–${max} characters\n• It must contain letters (not only numbers or symbols)\n\nSend /cancel to stop.`,
+    am: (min, max) => `✏️ እባክዎ አዲሱን ስምዎን ጽፈው ይላኩ።\n\n• ከ${min} እስከ ${max} ፊደላት\n• ፊደል መያዝ አለበት (ቁጥር ወይም ምልክት ብቻ አይሆንም)\n\nለማቆም /cancel ይላኩ።`
+  },
+  name_err_empty: { en: "❌ The name cannot be empty. Please type your new name.", am: "❌ ስም ባዶ መሆን አይችልም። እባክዎ አዲሱን ስምዎን ይጻፉ።" },
+  name_err_digits: { en: "❌ The name cannot be only numbers. Please type a name with letters.", am: "❌ ስም ቁጥር ብቻ መሆን አይችልም። እባክዎ ፊደል ያለው ስም ይጻፉ።" },
+  name_err_special: { en: "❌ The name cannot be only symbols. Please type a name with letters.", am: "❌ ስም ምልክት ብቻ መሆን አይችልም። እባክዎ ፊደል ያለው ስም ይጻፉ።" },
+  name_err_length: {
+    en: (min, max) => `❌ The name must be ${min}–${max} characters long. Please try again.`,
+    am: (min, max) => `❌ ስሙ ከ${min} እስከ ${max} ፊደላት መሆን አለበት። እባክዎ እንደገና ይሞክሩ።`
+  },
+  name_changed: { en: (n) => `✅ Your name was changed to *${n}*.`, am: (n) => `✅ ስምዎ ወደ *${n}* ተቀይሯል።` },
+  name_same: { en: (n) => `ℹ️ Your name is already *${n}*. Nothing was changed.`, am: (n) => `ℹ️ ስምዎ አስቀድሞ *${n}* ነው። ምንም አልተቀየረም።` },
+  name_cancelled: { en: "Name change cancelled.", am: "ስም መቀየሩ ተሰርዟል።" },
   hist_gm_title: { en: "🎮 Game details", am: "🎮 የጨዋታ ዝርዝር" },
   hist_gm_empty: { en: "You have not played any games yet.", am: "እስካሁን ምንም ጨዋታ አልተጫወቱም።" },
   // s = { played, wins, lost, staked, won } (money already formatted) · HTML

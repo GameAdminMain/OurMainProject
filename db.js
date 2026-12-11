@@ -310,6 +310,31 @@ const MANUAL_DEPOSIT_SQL = `
     LEFT JOIN LATERAL (SELECT d.id, d.status FROM deposits d WHERE UPPER(d.reference) = UPPER(r.reference) LIMIT 1) ud ON TRUE`;
 
 // ------------------------------------------------------------
+// users.telegram_username: the player's Telegram @username (without the @), NULL when they have none.
+// The column is added on first use (same idea as ensureApprovalSchema), so the bot keeps working
+// even if telegram_username_migration.sql was not run yet.
+// ------------------------------------------------------------
+let usernameColumnReady = null;
+
+function ensureUsernameColumn() {
+  if (!usernameColumnReady) {
+    usernameColumnReady = pool
+      .query(`ALTER TABLE public.users ADD COLUMN IF NOT EXISTS telegram_username varchar(64)`)
+      .catch(err => {
+        usernameColumnReady = null;   // try again on the next call
+        throw err;
+      });
+  }
+  return usernameColumnReady;
+}
+
+// Telegram usernames are 5–32 letters, digits or _ ; anything else (or none) is stored as NULL
+function cleanTelegramUsername(username) {
+  const u = String(username || "").trim().replace(/^@/, "");
+  return /^[A-Za-z0-9_]{1,64}$/.test(u) ? u : null;
+}
+
+// ------------------------------------------------------------
 // Approval modes (admin bot: Pending -> Approval modes)
 // payment_approval_modes and the 'deposit' admin role are added on first use, so the bot needs no manual SQL step.
 // ------------------------------------------------------------
@@ -1218,7 +1243,8 @@ async getActiveStakes() {
           is_blocked,
           is_admin,
           admin_role,
-          created_at
+          created_at,
+          to_jsonb(users) ->> 'telegram_username' AS telegram_username   -- works before the column exists too
         FROM users
         WHERE ${match.sql}
           AND is_active = TRUE
@@ -1387,11 +1413,32 @@ async getActiveStakes() {
   },
 
   // marks a user as online now (bot message / button, game app login). At most one write per user per minute.
-  async touchUserLastSeen(telegramId) {
+  // player changed their name (Statistics > tap name). name is already checked by bot.js (checkPlayerName).
+  async updateUserName(telegramId, name) {
+    const { rows } = await pool.query(
+      `UPDATE users SET name = $2, updated_at = NOW()
+       WHERE telegram_id = $1
+       RETURNING id, telegram_id, name`,
+      [telegramId, String(name).slice(0, 50)]
+    );
+    return rows[0] || null;
+  },
+
+  // username: pass ctx.from.username from the bot to keep users.telegram_username up to date
+  // (NULL if the player removed it); leave it out (undefined) where it is not known, e.g. the game app.
+  async touchUserLastSeen(telegramId, username) {
     const key = String(telegramId), now = Date.now();
     if (now - (lastSeenTouched.get(key) || 0) < LAST_SEEN_TOUCH_MS) return;
     lastSeenTouched.set(key, now);
     if (lastSeenTouched.size > 50000) lastSeenTouched.clear();
+    if (username !== undefined) {
+      await ensureUsernameColumn();
+      await pool.query(
+        `UPDATE users SET telegram_username = $2
+         WHERE telegram_id = $1 AND telegram_username IS DISTINCT FROM $2`,
+        [telegramId, cleanTelegramUsername(username)]
+      );
+    }
     await pool.query(
       `UPDATE users SET last_seen = NOW()
        WHERE telegram_id = $1 AND (last_seen IS NULL OR last_seen < NOW() - INTERVAL '1 minute')`,
@@ -1457,14 +1504,15 @@ async getActiveStakes() {
   // one user by users.id, same columns as getUserByPhoneForAdmin (used when an admin screen is re-opened)
   async getUserByIdForAdmin(userId) {
     const { rows } = await pool.query(
-      `SELECT id, telegram_id, name, phone, is_active, is_blocked, is_admin, admin_role, created_at
+      `SELECT id, telegram_id, name, phone, is_active, is_blocked, is_admin, admin_role, created_at,
+              to_jsonb(users) ->> 'telegram_username' AS telegram_username
        FROM users WHERE id = $1 AND is_active = TRUE LIMIT 1`,
       [userId]
     );
     return rows[0] || null;
   },
 
-async registerUser(telegramId, name, phone) {
+async registerUser(telegramId, name, phone, telegramUsername = null) {
   // phone numbers from any country are accepted (Ethiopian ones are stored as 251…)
   const normalizedPhone = normalizeAnyPhone(phone);
   const match = phoneMatch("phone", normalizedPhone);
@@ -1472,6 +1520,10 @@ async registerUser(telegramId, name, phone) {
   if (!normalizedPhone || !match) {
     throw new Error("Invalid phone number");
   }
+
+  // Telegram @username (without @), NULL when the player has none
+  const username = cleanTelegramUsername(telegramUsername);
+  await ensureUsernameColumn();
 
   const client = await pool.connect();
 
@@ -1529,6 +1581,7 @@ async registerUser(telegramId, name, phone) {
           telegram_id = $1,
           name = $2,
           phone = $3,
+          telegram_username = $5,
           is_active = TRUE,
           last_seen = NOW()
         WHERE id = $4
@@ -1538,7 +1591,8 @@ async registerUser(telegramId, name, phone) {
           telegramId,
           name,
           normalizedPhone,
-          existingUser.id
+          existingUser.id,
+          username
         ]
       );
 
@@ -1560,7 +1614,8 @@ async registerUser(telegramId, name, phone) {
         is_admin,
         is_blocked,
         last_seen,
-        language
+        language,
+        telegram_username
       )
       VALUES (
         $1,
@@ -1570,14 +1625,16 @@ async registerUser(telegramId, name, phone) {
         FALSE,
         FALSE,
         NOW(),
-        'en'
+        'en',
+        $4
       )
       RETURNING *
       `,
       [
         telegramId,
         name,
-        normalizedPhone
+        normalizedPhone,
+        username
       ]
     );
 
