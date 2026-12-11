@@ -4039,7 +4039,7 @@ bot.callbackQuery("admin_dw_table_stats", async (ctx) => {
 // ============================================================
 // ADMIN: 🎮 GAME DETAILS (statistics menu) — the admin sends a game ID (the code players see, e.g. AB12CD, or the game number)
 // and gets the game's status, money, players, winners and, for an interrupted game, the refund state of every player.
-// callbacks: admin_game_lookup (ask for the ID), admin_gd_<game id> (🔄 Refresh)
+// callbacks: admin_game_lookup (ask for the ID), admin_gd_<game id>_<page> (⬅️ / ➡️ pages of 10 players, 🔄 Refresh)
 // ============================================================
 const GAME_STATUS_TEXT = {
   waiting:   "⏳ Waiting for players",
@@ -4055,7 +4055,10 @@ const GAME_CANCEL_REASON = {
   orphaned_game:   "the game was left unfinished (server cleanup)",
   game_cancelled:  "cancelled"
 };
-const GAME_LIST_MAX = 25;   // players listed one by one; the rest are counted
+const GAME_PLAYERS_PAGE = 5;    // players per page (⬅️ Previous / Next ➡️)
+
+// 75-ball bingo letter of a number: B 1–15, I 16–30, N 31–45, G 46–60, O 61–75
+function bingoLetter(n) { return "BINGO"[Math.min(4, Math.max(0, Math.floor((Number(n) - 1) / 15)))]; }
 
 function gameDuration(a, b) {
   if (!a || !b) return null;
@@ -4063,7 +4066,7 @@ function gameDuration(a, b) {
   return sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
 }
 
-function adminGameDetailsView(d, isMain) {
+function adminGameDetailsView(d, isMain, page = 1) {
   const g = d.game;
   const players = d.players || [];
   const real = players.filter((p) => !p.is_test);
@@ -4076,7 +4079,10 @@ function adminGameDetailsView(d, isMain) {
   t += `🏠 ${htmlEsc(g.room_name || "—")} · 🎯 Stake <b>${histMoney(g.stake_amount)} ETB</b>\n` +
     `👥 Players: <b>${players.length}</b>` + (players.length !== real.length ? ` (${players.length - real.length} test accounts)` : "") +
     ` · 🃏 Cartelas: <b>${cardsTotal}</b>\n` +
-    `🔢 Numbers called: <b>${g.called_count}</b>/75\n\n` +
+    `🔢 Numbers called: <b>${g.called_count}</b>/75\n` +
+    ((g.called_numbers || []).length
+      ? `<i>In call order:</i> ${g.called_numbers.map((n) => bingoLetter(n) + n).join(" ")}\n\n`
+      : `\n`) +
     `💰 <b>Money</b>\n` +
     `Pot: <b>${histMoney(g.gross_pot)} ETB</b> · Commission ${Number(g.commission_rate)}%: <b>${histMoney(g.commission_amount)} ETB</b>\n` +
     `Prize: <b>${histMoney(g.prize_pool)} ETB</b>` + (g.is_split ? " (split between winners)" : "") + `\n\n` +
@@ -4117,33 +4123,38 @@ function adminGameDetailsView(d, isMain) {
       if (g.status === "completed") return "❌ lost";
       return "⏳ in game";
     };
-    t += `\n👥 <b>Players</b>\n`;
-    let shown = 0;
-    for (const [i, p] of players.slice(0, GAME_LIST_MAX).entries()) {
-      if (t.length > 3500) break;   // Telegram allows 4096 characters per message
-      shown++;
+    const pages = Math.max(1, Math.ceil(players.length / GAME_PLAYERS_PAGE));
+    const pg = Math.min(Math.max(1, Number(page) || 1), pages);
+    const from = (pg - 1) * GAME_PLAYERS_PAGE;
+    t += `\n👥 <b>Players</b> · page <b>${pg}/${pages}</b>\n`;
+    for (const [k, p] of players.slice(from, from + GAME_PLAYERS_PAGE).entries()) {
+      const i = from + k;
       const ids = (p.card_ids || []).join(", ");
       t += `${i + 1}. <b>${htmlEsc(p.name || "Unknown")}</b> · ID ${p.user_id}` + (p.is_test ? " · 🤖 test" : "") +
         (isMain && p.phone && !p.is_test ? ` · <code>${htmlEsc(displayAccountNumber(p.phone))}</code>` : "") + `\n` +
         `    🃏 ${p.cards} cartela${Number(p.cards) === 1 ? "" : "s"}${ids ? ` (${htmlEsc(ids)})` : ""} · paid ${histMoney(p.amount_paid)} ETB · ${resultOf(p)}` +
         (p.is_disqualified ? " · 🚫 disqualified" : "") + `\n`;
     }
-    if (players.length > shown) t += `…and ${players.length - shown} more player(s).\n`;
   } else {
     t += `\n👥 No players in this game.\n`;
   }
   return t;
 }
 
-function gameDetailsKeyboard(gameId) {
+function gameDetailsKeyboard(gameId, page = 1, playerCount = 0) {
   const kb = [];
-  if (gameId) kb.push([{ text: "🔄 Refresh", callback_data: `admin_gd_${gameId}` }]);
+  const pages = Math.max(1, Math.ceil(playerCount / GAME_PLAYERS_PAGE));
+  const nav = [];
+  if (gameId && page > 1) nav.push({ text: "⬅️ Previous", callback_data: `admin_gd_${gameId}_${page - 1}` });
+  if (gameId && page < pages) nav.push({ text: "Next ➡️", callback_data: `admin_gd_${gameId}_${page + 1}` });
+  if (nav.length) kb.push(nav);
+  if (gameId) kb.push([{ text: "🔄 Refresh", callback_data: `admin_gd_${gameId}_${page}` }]);
   kb.push([{ text: "🎮 Another game", callback_data: "admin_game_lookup" }]);
   kb.push([{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }, { text: "🏠 Home", callback_data: "admin_home" }]);
   return { inline_keyboard: kb };
 }
 
-async function sendGameDetails(ctx, admin, input, mode) {
+async function sendGameDetails(ctx, admin, input, mode, page = 1) {
   const d = await db.getAdminGameDetails(input);
   if (!d) {
     await respond(mode, ctx,
@@ -4151,8 +4162,10 @@ async function sendGameDetails(ctx, admin, input, mode) {
       { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(null) });
     return false;
   }
-  await respond(mode, ctx, adminGameDetailsView(d, admin.admin_role === "main"),
-    { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(d.game.id) });
+  const pages = Math.max(1, Math.ceil(d.players.length / GAME_PLAYERS_PAGE));
+  const pg = Math.min(Math.max(1, Number(page) || 1), pages);
+  await respond(mode, ctx, adminGameDetailsView(d, admin.admin_role === "main", pg),
+    { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(d.game.id, pg, d.players.length) });
   return true;
 }
 
@@ -4189,12 +4202,12 @@ async function gameLookupTextHook(ctx, telegramId, text) {
   return true;
 }
 
-bot.callbackQuery(/^admin_gd_(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^admin_gd_(\d+)(?:_(\d+))?$/, async (ctx) => {
   try {
     await answerCallback(ctx);
     const admin = await getCurrentAdminPermission(ctx, "statistics");
     if (!admin) return;
-    await sendGameDetails(ctx, admin, Number(ctx.match[1]), "edit");   // a number = the game's id (not a code)
+    await sendGameDetails(ctx, admin, Number(ctx.match[1]), "edit", Number(ctx.match[2]) || 1);   // a number = the game's id (not a code)
   } catch (err) {
     console.error("admin_gd error:", err);
     await respond("reply", ctx, "❌ Could not load that game.");
