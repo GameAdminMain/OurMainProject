@@ -10,7 +10,7 @@
  *   BOT_NAME=Mesob Bingo        (optional, shown in messages)
  *   BOT_VERSION=v2             (optional, appended to the name)
  */
-const { Bot, webhookCallback, session, InputFile } = require("grammy");
+const { Bot, Api, webhookCallback, session, InputFile } = require("grammy");
 
 const { I18N, tr, normLang, LANGS, SHOWN_LANGS, LANG_NAMES, BOT_NAME, BOT_VERSION, BOT_TITLE } = require("../i18n");   // all texts live in i18n.js
 
@@ -167,8 +167,13 @@ function frUserScreen(status, userId) {
   };
 }
 
-function frSystemScreen(status) {
+function frSystemScreen(status, alerts = {}) {
   const sys = status.system || {};
+  const onOff = (k) => (alerts[k] === true ? "🔔 ON" : "🔕 OFF");
+  const alertBtn = (k, code) => ({
+    text: `${ADMIN_ALERT_LABEL[k]}: ${alerts[k] === true ? "ON ➜ turn off" : "OFF ➜ turn on"}`,
+    callback_data: `admin_alert_${code}`
+  });
   const line = (code) => {
     const f = FR_FEATURES[code];
     return `${sys[f.key]?.enabled === false ? "⏸ PAUSED" : "✅ ON"}  ${f.en}`;
@@ -181,7 +186,12 @@ function frSystemScreen(status) {
     text:
       `⚙️ *System money controls*\n\n` +
       ["d", "w", "tm", "tp"].map(line).join("\n") +
-      `\n\nPausing a feature stops it for *every* user. Withdrawals already requested stay pending.`,
+      `\n\nPausing a feature stops it for *every* user. Withdrawals already requested stay pending.` +
+      `\n\n*Admin alerts*\n` +
+      `${onOff("deposit")}  📥 Deposits → main + deposit admins\n` +
+      `_automatic deposit received, manual deposit requested_\n` +
+      `${onOff("withdrawal")}  📤 Withdrawals → main + withdrawal admins\n` +
+      `_manual withdrawal requested (automatic ones always send "SEND THIS WITHDRAWAL NOW")_`,
     reply_markup: {
       inline_keyboard: [
         [btn("d"), btn("w")],
@@ -195,6 +205,8 @@ function frSystemScreen(status) {
           { text: "⏸ Pause everything", callback_data: "fr_st_a" },
           { text: "▶️ Resume everything", callback_data: "fr_sr_a" }
         ],
+        [alertBtn("deposit", "dep")],
+        [alertBtn("withdrawal", "wd")],
         [{ text: "📏 Deposit / Withdraw / Transfer rules", callback_data: "admin_rl" }],
         [{ text: "🏠 Home", callback_data: "admin_home" }]
       ]
@@ -320,6 +332,13 @@ function tgErrorText(e) { return String((e && (e.description || e.message)) || "
 
 async function respond(mode, target, ...args) {
   const isCtx = target !== null && typeof target === "object";
+  // 🔄 Refresh: the screen a Refresh button sends is put IN PLACE of the message the button was on (no new message).
+  // Only the first screen (a text with buttons) of that press; error texts and later messages are still sent as new.
+  if (mode === "reply" && isCtx && target.isRefreshPress && !target.refreshReplaced &&
+      args[1] && args[1].reply_markup && args[1].reply_markup.inline_keyboard) {
+    target.refreshReplaced = true;
+    mode = "edit";
+  }
   const textAt = mode === "editById" ? 1 : (mode === "photo" ? -1 : 0);
   if (textAt >= 0 && typeof args[textAt] !== "string") args[textAt] = String(args[textAt] ?? "");
   if (textAt >= 0 && args[textAt].length > TELEGRAM_TEXT_LIMIT) args[textAt] = args[textAt].slice(0, TELEGRAM_TEXT_LIMIT - 1) + "…";
@@ -419,6 +438,21 @@ bot.use(async (ctx, next) => {
 // Every button that belongs to the admin area is checked against the database BEFORE its handler runs, so a handler
 // that forgets its own check (or a forged / replayed callback_data) can never be used by a normal user.
 // The role rules inside each handler (main / withdrawal / broadcast / statistics) still apply on top of this.
+// 🔄 Refresh buttons (any language): respond() shows their screen in place of the old one, see respond()
+let refreshLabels = null;
+function isRefreshLabel(text) {
+  if (!refreshLabels) refreshLabels = new Set(["🔄 Refresh", ...LANGS.map((l) => tr(l, "btn_refresh"))].map((t) => String(t || "").trim()));
+  return refreshLabels.has(String(text || "").trim());
+}
+bot.use((ctx, next) => {
+  const cq = ctx.callbackQuery;
+  if (cq && typeof cq.data === "string") {
+    const rows = cq.message?.reply_markup?.inline_keyboard || [];
+    ctx.isRefreshPress = rows.some((row) => (row || []).some((b) => b && b.callback_data === cq.data && isRefreshLabel(b.text)));
+  }
+  return next();
+});
+
 const ADMIN_CALLBACK_RE = /^(admin_|fr_|approve_withdrawal_|reject_withdrawal_|remove_admin_|set_admin_|broadcast_)/;
 
 // Telegram takes only ONE answer per button press. Many admin handlers answer first (a plain "got it") and check the
@@ -2976,8 +3010,8 @@ bot.callbackQuery(/^fr_ux_(\d+)_(t|a)_(0|1)$/, async (ctx) => {
 
 // ---- system-wide ----
 async function showFrSystem(ctx) {
-  const status = await db.getFinancialStatus(null);
-  const v = frSystemScreen(status);
+  const [status, alerts] = await Promise.all([db.getFinancialStatus(null), getAdminAlertSettingsSafe()]);
+  const v = frSystemScreen(status, alerts);
   try {
     await respond("edit", ctx, v.text, { parse_mode: "Markdown", reply_markup: v.reply_markup });
   } catch (_) { /* the screen was already identical */ }
@@ -3053,6 +3087,26 @@ bot.callbackQuery(/^fr_sr_(t|a)$/, async (ctx) => {
   } catch (err) {
     console.error("fr_sr error:", err);
     await respond("reply", ctx, "❌ " + (err.message || "Something went wrong."));
+  }
+});
+
+// 🔔 admin alerts on/off (main admin): dep / wd on the Money Controls screen, new on the Statistics menu
+bot.callbackQuery(/^admin_alert_(dep|wd|new)$/, async (ctx) => {
+  try {
+    const admin = await frAdminOnly(ctx);
+    if (!admin) return denyAccess(ctx);
+    const key = ADMIN_ALERT_BY_CODE[ctx.match[1]];
+    const current = await db.getAdminAlertSettings();
+    const r = await db.setAdminAlertSetting(key, current[key] !== true, admin.telegram_id);
+    if (!r.success) return ctx.answerCallbackQuery({ text: `❌ ${r.message}`, show_alert: true }).catch(() => {});
+    const on = r.settings[key] === true;
+    console.log(`[alerts] ${admin.name || admin.telegram_id} turned ${key} alerts ${on ? "ON" : "OFF"}`);
+    await ctx.answerCallbackQuery({ text: `${ADMIN_ALERT_LABEL[key]}: ${on ? "ON" : "OFF"}` }).catch(() => {});
+    if (key === "new_user") await showAdminStatisticsMenu(ctx, admin);
+    else await showFrSystem(ctx);
+  } catch (err) {
+    console.error("admin_alert error:", err);
+    await ctx.answerCallbackQuery({ text: "❌ Could not save the alert setting.", show_alert: true }).catch(() => {});
   }
 });
 
@@ -3900,99 +3954,40 @@ bot.callbackQuery(/^admin_top_(d|w)_(all|30|7)$/, async (ctx) => {
 // ADMIN STATISTICS MENU
 // ============================================================
 
+// 📊 Statistics menu. The main admin also gets the 👤 new user alerts switch here.
+async function showAdminStatisticsMenu(ctx, admin) {
+  const isMain = admin?.admin_role === "main";
+  const alerts = isMain ? await getAdminAlertSettingsSafe() : null;
+  const kb = [
+    [{ text: "📊 General Statistics", callback_data: "admin_statistics" }],
+    [{ text: "💰 Financial Statistics", callback_data: "admin_financial_statistics" }],
+    [{ text: "👤 User Financial Statistics", callback_data: "admin_user_financial_statistics" }],
+    [{ text: "🏆 Top Depositors & Withdrawers", callback_data: "admin_top_d_all" }],
+    [{ text: "👥 Registered Users", callback_data: "admin_reg_users_1" }],
+    [{ text: "🧾 Deposit & Withdrawal Status", callback_data: "admin_dw_table_stats" }]
+  ];
+  let text = "📊 *STATISTICS*\n\nChoose the type of statistics you want to view:";
+  if (isMain) {
+    const on = alerts.new_user === true;
+    kb.push([{ text: `${ADMIN_ALERT_LABEL.new_user}: ${on ? "ON ➜ turn off" : "OFF ➜ turn on"}`, callback_data: "admin_alert_new" }]);
+    text += `\n\n${on ? "🔔 ON" : "🔕 OFF"}  *New user alerts*: a message to main + statistics admins when a new player registers.`;
+  }
+  kb.push([{ text: "🏠 Home", callback_data: "admin_home" }]);
+  await respond("edit", ctx, text, { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } });
+}
+
 bot.callbackQuery(
   "admin_statistics_menu",
   async (ctx) => {
-
     try {
-
       await answerCallback(ctx);
-
-      const admin =
-        await getCurrentAdminPermission(
-          ctx,
-          "statistics"
-        );
-
-      if (!admin) {
-        return;
-      }
-
-      await respond("edit", ctx, 
-        "📊 *STATISTICS*\n\n" +
-        "Choose the type of statistics you want to view:",
-        {
-          parse_mode: "Markdown",
-          reply_markup: {
-            inline_keyboard: [
-
-              [
-                {
-                  text: "📊 General Statistics",
-                  callback_data: "admin_statistics"
-                }
-              ],
-
-              [
-                {
-                  text: "💰 Financial Statistics",
-                  callback_data: "admin_financial_statistics"
-                }
-              ],
-
-              [
-                {
-                  text: "👤 User Financial Statistics",
-                  callback_data: "admin_user_financial_statistics"
-                }
-              ],
-
-              [
-                {
-                  text: "🏆 Top Depositors & Withdrawers",
-                  callback_data: "admin_top_d_all"
-                }
-              ],
-
-              [
-                {
-                  text: "👥 Registered Users",
-                  callback_data: "admin_reg_users_1"
-                }
-              ],
-
-              [
-                {
-                  text: "🧾 Deposit & Withdrawal Status",
-                  callback_data: "admin_dw_table_stats"
-                }
-              ],
-
-              [
-                {
-                  text: "🏠 Home",
-                  callback_data: "admin_home"
-                }
-              ]
-
-            ]
-          }
-        }
-      );
-
+      const admin = await getCurrentAdminPermission(ctx, "statistics");
+      if (!admin) return;
+      await showAdminStatisticsMenu(ctx, admin);
     } catch (err) {
-
-      console.error(
-        "Admin statistics menu error:",
-        err
-      );
-
-      await respond("reply", ctx, 
-        "❌ Could not open statistics."
-      );
-
+      console.error("Admin statistics menu error:", err);
+      await respond("reply", ctx, "❌ Could not open statistics.");
     }
-
   }
 );
 // ============================================================
@@ -5704,6 +5699,7 @@ bot.on("message:contact", async (ctx) => {
 
     // sign-up bonus: only for a brand-new account (not for someone who reconnects an old one), sent right away
     if (result.status === "new") {
+      alertNewUser(telegramId, user, ctx.from?.username || null);   // 👤 new user alert (if ON)
       const gift = await db.awardSignupBonus(user.id);
       if (gift.awarded) {
         await respond("reply", ctx, tr(lang, "signup_bonus", gift.amount), { parse_mode: "Markdown" });
@@ -9921,7 +9917,10 @@ async function saveManualDepositRequest(ctx, telegramId, lang, paymentMethod, sh
     requestedAmount: amount
   });
   clearPendingState(telegramId);
-  // no alert to the admins: the request shows under ⏳ Pending -> 📥 Deposits
+  // the request shows under ⏳ Pending -> 📥 Deposits; with 📥 deposit alerts ON the deposit + main admins also get a message
+  db.getUserByTelegramId(telegramId)
+    .then((u) => alertManualDepositRequest(telegramId, u, r.request, paymentMethod, shown))
+    .catch((e) => console.error("manual deposit alert error:", e.message));
   await respond("reply", ctx, tr(lang, "dep_manual_received_user", r.request.reference), { parse_mode: "Markdown" });
 }
 
@@ -9957,13 +9956,151 @@ function rejectReasonKeyboard(id) {
   return kb;
 }
 
+// ============================================================
+// ADMIN ALERTS (deposit / withdrawal / new user), each switched ON/OFF by the main admin:
+//   📥 deposit alerts    (Money Controls) -> main + deposit admins:    automatic deposit credited, manual deposit requested
+//   📤 withdrawal alerts (Money Controls) -> main + withdrawal admins: manual withdrawal requested
+//      (an automatic withdrawal always sends "SEND THIS WITHDRAWAL NOW" to the same admins, the alerts switch does not mute it)
+//   👤 new user alerts   (Statistics)     -> main + statistics admins: a new player registered
+// Test accounts (Telegram ids 1–300) never trigger an alert. Alerts are sent in the background, the player never waits.
+// Two bots run this file (BOT_TOKEN, BOT_TOKEN2): an alert goes out through the bot that saw the event; if the admin never
+// opened that bot, it is sent through the other one.
+// ============================================================
+const ADMIN_ALERT_LABEL = { deposit: "📥 Deposit alerts", withdrawal: "📤 Withdrawal alerts", new_user: "👤 New user alerts" };
+const ADMIN_ALERT_BY_CODE = { dep: "deposit", wd: "withdrawal", new: "new_user" };
+
+function isTestTelegramId(telegramId) {
+  const n = Number(telegramId);
+  return Number.isFinite(n) && n >= 1 && n <= 300;
+}
+
+async function getAdminAlertSettingsSafe() {
+  try { return await db.getAdminAlertSettings(); }
+  catch (err) { console.error("getAdminAlertSettings error:", err.message); return { deposit: false, withdrawal: false, new_user: false }; }
+}
+
+let otherBotApi;   // undefined = not looked up yet, null = there is no other bot
+function getOtherBotApi() {
+  if (otherBotApi === undefined) {
+    const tokens = [process.env.BOT_TOKEN, process.env.BOT_TOKEN2, process.env.bot_token2].map((t) => String(t || "").trim());
+    const other = tokens.find((t) => t && t !== BOT_TOKEN);
+    otherBotApi = other ? new Api(other) : null;
+  }
+  return otherBotApi;
+}
+
+// send an alert to one admin; when this bot cannot write to them (never started it / blocked it) try the other bot
+async function sendAdminAlert(chatId, text, extra = {}) {
+  try {
+    return await respond("send", chatId, text, extra);
+  } catch (e) {
+    const d = tgErrorText(e);
+    const other = /chat not found|bot was blocked|can't initiate|user is deactivated|Forbidden/i.test(d) ? getOtherBotApi() : null;
+    if (!other) throw e;
+    try { return await other.sendMessage(chatId, text, extra); }
+    catch (e2) {
+      if (/can't parse entities/i.test(tgErrorText(e2)) && extra.parse_mode) {
+        const x = { ...extra }; delete x.parse_mode;
+        return other.sendMessage(chatId, text, x);
+      }
+      throw e2;
+    }
+  }
+}
+
+// key = deposit | withdrawal | new_user. text may be a function (role) => text, so a role can get a different text.
+// Never throws, never waits for Telegram: call it without await.
+function sendAdminAlerts(key, telegramId, text, extra = {}) {
+  if (isTestTelegramId(telegramId)) return Promise.resolve();
+  return (async () => {
+    const settings = await getAdminAlertSettingsSafe();
+    if (settings[key] !== true) return;
+    const admins = await db.getAdminAlertRecipients(key);
+    for (const { telegramId: id, role } of admins) {
+      const body = typeof text === "function" ? text(role) : text;
+      try { await sendAdminAlert(id, body, { parse_mode: "Markdown", ...extra }); }
+      catch (e) { console.warn(`${key} alert to admin ${id} failed:`, tgErrorText(e)); }
+    }
+  })().catch((err) => console.error(`${key} alert error:`, err));
+}
+
+function alertWhen(d = new Date()) {
+  try {
+    return new Date(d).toLocaleString("en-GB", { timeZone: "Africa/Addis_Ababa", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+  } catch (_) { return new Date(d).toISOString().slice(0, 16).replace("T", " "); }
+}
+
+function alertPlayerLine(u) {
+  return `👤 Player: *${mdEsc(u?.name || "Unknown")}*` + (u?.phone ? ` (\`${displayAccountNumber(u.phone)}\`)` : "") + (u?.id ? `  ID ${u.id}` : "");
+}
+
+// a player's deposit was credited automatically (receipt verified)
+function alertAutoDeposit(telegramId, user, receipt, result, paymentMethod) {
+  const dep = result?.deposit || {};
+  const amount = Number(dep.amount ?? receipt?.settledAmount ?? 0);
+  const pm = paymentMethod?.name || "";
+  sendAdminAlerts("deposit", telegramId,
+    "✅ *DEPOSIT RECEIVED (automatic)*\n\n" +
+    alertPlayerLine(user) + "\n" +
+    `💰 Amount: *${admEtb(amount)} ETB*\n` +
+    (pm ? `💳 Method: *${mdEsc(pm)}*\n` : "") +
+    `🧾 Reference: \`${dep.reference || receipt?.receiptNo || "—"}\`\n` +
+    (dep.id ? `🆔 Deposit #${dep.id}\n` : "") +
+    `📅 ${alertWhen()}`
+  );
+}
+
+// a player asked for a manual deposit (deposit approval mode = manual): it waits in Pending -> Deposits
+function alertManualDepositRequest(telegramId, user, request, paymentMethod, shown) {
+  const pm = paymentMethod?.name || "";
+  sendAdminAlerts("deposit", telegramId,
+    "📥 *NEW DEPOSIT REQUEST (manual)*\n\n" +
+    (request?.id ? `🆔 Request #${request.id}\n` : "") +
+    alertPlayerLine(user) + "\n" +
+    (request?.requested_amount != null ? `💰 Player says they sent: *${admEtb(request.requested_amount)} ETB*\n` : "") +
+    (pm ? `💳 Method: *${mdEsc(pm)}*\n` : "") +
+    `🧾 Reference: \`${request?.reference || "—"}\`\n` +
+    (shown?.number ? `📱 Account shown: \`${displayAccountNumber(shown.number)}\`\n` : "") +
+    `📅 ${alertWhen()}`,
+    { reply_markup: { inline_keyboard: [[{ text: "📥 Open pending deposits", callback_data: "admin_pdep" }]] } }
+  );
+}
+
+// a player asked for a withdrawal that waits for an admin (withdraw approval mode = manual)
+function alertManualWithdrawalRequest(created) {
+  const pm = created?.payment_method_name || "";
+  sendAdminAlerts("withdrawal", created?.telegram_id,
+    "📤 *NEW WITHDRAWAL REQUEST (manual)*\n\n" +
+    `🆔 Withdrawal #${created?.withdrawal_id}\n` +
+    `👤 Player: *${mdEsc(created?.user_name || "Unknown")}*` + (created?.user_id ? `  ID ${created.user_id}` : "") + "\n" +
+    `💰 Amount: *${admEtb(created?.amount)} ETB*\n` +
+    (pm ? `💳 Method: ${created?.payment_method_emoji || ""} *${mdEsc(pm)}*\n` : "") +
+    `📱 Send to: \`${displayAccountNumber(created?.account_number) || "—"}\`\n` +
+    `👤 Account name: *${mdEsc(created?.account_name || "—")}*\n` +
+    `📅 ${alertWhen()}`,
+    { reply_markup: { inline_keyboard: [[{ text: "⏳ Pending", callback_data: "admin_pending" }]] } }
+  );
+}
+
+// a new player registered (not a reconnected account). The phone number is shown to main admins only.
+function alertNewUser(telegramId, user, telegramUsername) {
+  sendAdminAlerts("new_user", telegramId, (role) =>
+    "👤 *NEW PLAYER REGISTERED*\n\n" +
+    `👤 Name: *${mdEsc(user?.name || "Unknown")}*\n` +
+    `🔗 Username: ${telegramUsername ? "@" + mdEsc(telegramUsername) : "none"}\n` +
+    (role === "main" && user?.phone ? `📱 Phone: \`${displayAccountNumber(user.phone)}\`\n` : "") +
+    `🆔 ID ${user?.id ?? "—"}  ·  TG \`${telegramId}\`\n` +
+    `📅 ${alertWhen(user?.created_at || new Date())}`
+  );
+}
+
 // a withdrawal was approved by the bot (approved = auto) or could not be (left in Pending): tell the withdrawal admins
 async function notifyWithdrawalApprovers(text) {
   try {
     const ids = await db.getWithdrawalApproverTelegramIds();
     const reply_markup = { inline_keyboard: [[{ text: "⏳ Pending", callback_data: "admin_pending" }]] };
     for (const id of ids) {
-      try { await respond("send", id, text, { parse_mode: "Markdown", reply_markup }); }
+      try { await sendAdminAlert(id, text, { parse_mode: "Markdown", reply_markup }); }
       catch (e) { console.warn(`withdrawal alert to admin ${id} failed:`, tgErrorText(e)); }
     }
   } catch (err) {
@@ -9974,7 +10111,10 @@ async function notifyWithdrawalApprovers(text) {
 // called right after a withdrawal request was created. Returns true when the bot approved it.
 async function handleNewWithdrawalApproval(created) {
   const modes = await getApprovalModesSafe();
-  if (modes.withdraw !== "auto" || !created?.withdrawal_id) return false;
+  if (modes.withdraw !== "auto" || !created?.withdrawal_id) {
+    if (created?.withdrawal_id) alertManualWithdrawalRequest(created);   // waits for an admin: 📤 withdrawal alert (if ON)
+    return false;
+  }
 
   const r = await db.autoApproveWithdrawal(created.withdrawal_id);
   if (r && r.success) {
@@ -12370,6 +12510,7 @@ bot.on(
 
             if (result2.success)
              {
+              alertAutoDeposit(telegramId, depositUser, receipt, result2, ctx.session.paymentMethod);   // 📥 deposit alert (if ON)
               clearPendingState(
                 telegramId
               );

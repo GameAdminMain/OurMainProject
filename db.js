@@ -766,6 +766,34 @@ async function creditPendingDepositTx(client, { userId, telegramId, deposit, pay
         return { transactionId, transaction, updatedPaymentAccount, completedDepositResult, awardedBonuses, balances };
 }
 
+// ------------------------------------------------------------
+// Admin alerts on/off (admin bot: Money Controls -> deposit / withdrawal alerts, Statistics -> new user alerts)
+// One row per alert in admin_notification_settings (admin_notifications.sql). The table is also created on first use,
+// so the bot keeps working if the SQL file was not run yet. A missing row = OFF.
+// ------------------------------------------------------------
+const ADMIN_ALERT_KEYS = ["deposit", "withdrawal", "new_user"];
+// who gets each alert: main admins + the admins of this role
+const ADMIN_ALERT_ROLES = { deposit: "deposit", withdrawal: "withdrawal", new_user: "statistics" };
+let adminAlertSchemaReady = null;
+function ensureAdminAlertSchema() {
+  if (!adminAlertSchemaReady) {
+    adminAlertSchemaReady = pool
+      .query(
+        `CREATE TABLE IF NOT EXISTS public.admin_notification_settings (
+           key         text PRIMARY KEY CHECK (key IN ('deposit', 'withdrawal', 'new_user')),
+           enabled     boolean NOT NULL DEFAULT false,
+           updated_by  bigint,
+           updated_at  timestamptz NOT NULL DEFAULT now()
+         )`
+      )
+      .catch(err => {
+        adminAlertSchemaReady = null;   // try again on the next call
+        throw err;
+      });
+  }
+  return adminAlertSchemaReady;
+}
+
 // users.last_seen writes are throttled (telegramId -> ms of the last write)
 const lastSeenTouched = new Map();
 const LAST_SEEN_TOUCH_MS = 60 * 1000;
@@ -6293,6 +6321,46 @@ async approveDeposit(receipt, telegramId) {
         WHERE is_admin = TRUE AND admin_role IN ('main', 'deposit') AND is_active = TRUE AND is_blocked = FALSE`
     );
     return rows.map((r) => String(r.telegram_id));
+  },
+
+  // ---------- Admin alerts on/off ----------
+  // { deposit: bool, withdrawal: bool, new_user: bool }   (OFF when not set, or when the setting cannot be read)
+  async getAdminAlertSettings() {
+    const out = { deposit: false, withdrawal: false, new_user: false };
+    await ensureAdminAlertSchema();
+    const { rows } = await pool.query(`SELECT key, enabled FROM admin_notification_settings`);
+    for (const r of rows) if (r.key in out) out[r.key] = r.enabled === true;
+    return out;
+  },
+
+  // main admin only (checked in the same statement). Returns the new settings.
+  async setAdminAlertSetting(key, enabled, adminTelegramId) {
+    if (!ADMIN_ALERT_KEYS.includes(key)) throw new Error("Unknown alert: " + key);
+    await ensureAdminAlertSchema();
+    const { rowCount } = await pool.query(
+      `INSERT INTO admin_notification_settings (key, enabled, updated_by, updated_at)
+       SELECT $1, $2, a.telegram_id, now()
+         FROM users a
+        WHERE a.telegram_id = $3 AND a.is_admin = TRUE AND a.admin_role = 'main'
+          AND a.is_active = TRUE AND a.is_blocked = FALSE
+       ON CONFLICT (key) DO UPDATE
+         SET enabled = EXCLUDED.enabled, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+      [key, enabled === true, adminTelegramId]
+    );
+    if (!rowCount) return { success: false, message: "Only a main admin can change admin alerts." };
+    return { success: true, settings: await module.exports.getAdminAlertSettings() };
+  },
+
+  // who gets this alert: active main admins + active admins of the alert's role -> [{ telegramId, role }]
+  async getAdminAlertRecipients(key) {
+    const role = ADMIN_ALERT_ROLES[key];
+    if (!role) return [];
+    const { rows } = await pool.query(
+      `SELECT telegram_id, admin_role FROM users
+        WHERE is_admin = TRUE AND admin_role IN ('main', $1) AND is_active = TRUE AND is_blocked = FALSE`,
+      [role]
+    );
+    return rows.map((r) => ({ telegramId: String(r.telegram_id), role: r.admin_role }));
   },
 
   // telegram ids of the admins who handle Pending withdrawals (withdrawal admins + main admins)
