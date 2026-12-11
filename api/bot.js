@@ -1472,6 +1472,7 @@ async function showUserStatistics(ctx, mode = "edit") {
       message,
       {
         parse_mode: "Markdown",
+        link_preview_options: { is_disabled: true },   // no "Telegram / Mesob Bingo" preview card for the name link
         reply_markup: {
           inline_keyboard: [
             [
