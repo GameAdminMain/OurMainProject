@@ -1386,6 +1386,74 @@ async getActiveStakes() {
     return h;
   },
 
+  // ---------- admin Statistics -> 🎮 Game details: one game by its code (what players see, e.g. in refund messages) or its number ----------
+  // Returns null when no game matches. Players: everyone in the game with cartelas, paid, won and refund state
+  // (refunds = financial_transactions type 'refund' that reverse the cartela's stake, written by cancel_bingo_game()).
+  async getAdminGameDetails(input) {
+    const byIdOnly = typeof input === "number";   // the 🔄 Refresh button passes the game's id
+    const raw = String(input ?? "").trim().replace(/^#/, "");
+    if (!raw || raw.length > 40) return null;
+    const asId = /^\d{1,12}$/.test(raw) ? Number(raw) : null;
+    const { rows: g } = await pool.query(
+      `SELECT g.id, g.game_code, g.status, g.stake_id, g.stake_amount, g.commission_rate, g.gross_pot, g.commission_amount,
+              g.prize_pool, g.card_count, g.max_cards_per_player, g.is_split,
+              COALESCE(array_length(g.called_numbers, 1), 0)::int AS called_count,
+              g.selection_started_at, g.started_at, g.ended_at, g.created_at,
+              r.name AS room_name, s.name AS stake_name,
+              EXTRACT(EPOCH FROM (now() - COALESCE(g.started_at, g.selection_started_at, g.created_at)))::int AS age_seconds
+         FROM bingo_games g
+         LEFT JOIN bingo_rooms r ON r.id = g.room_id
+         LEFT JOIN bingo_stakes s ON s.id = g.stake_id
+        WHERE (NOT $3::boolean AND UPPER(g.game_code) = UPPER($1)) OR ($2::bigint IS NOT NULL AND g.id = $2::bigint)
+        ORDER BY (UPPER(g.game_code) = UPPER($1)) DESC
+        LIMIT 1`,
+      [raw, asId, byIdOnly]
+    );
+    if (!g.length) return null;
+    const game = g[0];
+
+    const { rows: players } = await pool.query(
+      `WITH cards AS (
+         SELECT pc.participant_id, pc.id AS pc_id, pc.card_id, pc.is_disqualified,
+                ft.id AS refund_tx_id, ft.created_at AS refunded_at, ft.metadata ->> 'reason' AS refund_reason
+           FROM bingo_participant_cards pc
+           LEFT JOIN LATERAL (
+             SELECT f.id, f.created_at, f.metadata FROM financial_transactions f
+              WHERE f.reversed_transaction_id = pc.transaction_id AND f.type = 'refund'
+              ORDER BY f.id LIMIT 1
+           ) ft ON TRUE
+          WHERE pc.game_id = $1
+       )
+       SELECT bp.id AS participant_id, bp.user_id, u.name, u.phone, u.telegram_id::text AS telegram_id,
+              (u.telegram_id BETWEEN 1 AND 300) AS is_test,
+              bp.amount_paid, bp.amount_won, bp.status, bp.is_disqualified,
+              COUNT(c.pc_id)::int AS cards,
+              COALESCE(ARRAY_AGG(c.card_id ORDER BY c.card_id) FILTER (WHERE c.pc_id IS NOT NULL), '{}') AS card_ids,
+              COUNT(c.refund_tx_id)::int AS refunded_cards,
+              COALESCE((SELECT SUM(le.amount) FROM ledger_entries le
+                          JOIN wallets w ON w.id = le.wallet_id AND w.user_id = bp.user_id
+                         WHERE le.transaction_id IN (SELECT c2.refund_tx_id FROM cards c2
+                                                      WHERE c2.participant_id = bp.id AND c2.refund_tx_id IS NOT NULL)), 0) AS refunded_amount,
+              MAX(c.refunded_at) AS refunded_at,
+              MAX(c.refund_reason) AS refund_reason
+         FROM bingo_participants bp
+         JOIN users u ON u.id = bp.user_id
+         LEFT JOIN cards c ON c.participant_id = bp.id
+        WHERE bp.game_id = $1
+        GROUP BY bp.id, u.id
+        ORDER BY (bp.amount_won > 0) DESC, (u.telegram_id BETWEEN 1 AND 300), bp.joined_at, bp.id`,
+      [game.id]
+    );
+
+    const { rows: winners } = await pool.query(
+      `SELECT w.user_id, u.name, w.card_id, w.payout, w.created_at
+         FROM bingo_winners w JOIN users u ON u.id = w.user_id
+        WHERE w.game_id = $1 ORDER BY w.id`,
+      [game.id]
+    );
+    return { game, players, winners };
+  },
+
   // when ONE user was last online: the newest of users.last_seen (bot / game app), the last game joined and the last
   // deposit / withdrawal request. The activity tables cover the time before last_seen was kept up to date.
   async getAdminUserLastActivity(userId) {

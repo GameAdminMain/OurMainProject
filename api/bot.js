@@ -255,6 +255,7 @@ const pendingAdminRoleSearch = new Map();
 const pendingBroadcastRecipient = new Map();
 const pendingTransfer = {};
 const pendingRemovedAccountSearch = new Map(); // admin telegramId -> expiry (ms)
+const pendingGameLookup = new Map();           // admin telegramId -> expiry (ms): waiting for a game ID (Statistics > 🎮 Game details)
 const pendingNameChange = new Map();           // player telegramId -> expiry (ms): waiting for the new name (Statistics > tap name)
 
 // ============================================================
@@ -271,6 +272,7 @@ function clearPendingState(telegramId)
   delete pendingAdminAccount[telegramId];
   pendingRemovedAccountSearch.delete(telegramId);
   pendingNameChange.delete(telegramId);
+  pendingGameLookup.delete(telegramId);
   pendingDepositAmount.delete(String(telegramId));
   pendingDepositReason.delete(String(telegramId));
   pendingManualDepositRef.delete(String(telegramId));
@@ -3965,7 +3967,8 @@ async function showAdminStatisticsMenu(ctx, admin) {
     [{ text: "👤 User Financial Statistics", callback_data: "admin_user_financial_statistics" }],
     [{ text: "🏆 Top Depositors & Withdrawers", callback_data: "admin_top_d_all" }],
     [{ text: "👥 Registered Users", callback_data: "admin_reg_users_1" }],
-    [{ text: "🧾 Deposit & Withdrawal Status", callback_data: "admin_dw_table_stats" }]
+    [{ text: "🧾 Deposit & Withdrawal Status", callback_data: "admin_dw_table_stats" }],
+    [{ text: "🎮 Game details", callback_data: "admin_game_lookup" }]
   ];
   let text = "📊 *STATISTICS*\n\nChoose the type of statistics you want to view:";
   if (isMain) {
@@ -4030,6 +4033,171 @@ bot.callbackQuery("admin_dw_table_stats", async (ctx) => {
     if (/message is not modified/i.test(String(err.message))) return;
     console.error("Deposit/withdrawal status error:", err);
     await respond("reply", ctx, "❌ Could not load the deposit and withdrawal status.");
+  }
+});
+
+// ============================================================
+// ADMIN: 🎮 GAME DETAILS (statistics menu) — the admin sends a game ID (the code players see, e.g. AB12CD, or the game number)
+// and gets the game's status, money, players, winners and, for an interrupted game, the refund state of every player.
+// callbacks: admin_game_lookup (ask for the ID), admin_gd_<game id> (🔄 Refresh)
+// ============================================================
+const GAME_STATUS_TEXT = {
+  waiting:   "⏳ Waiting for players",
+  selection: "🃏 Cartela selection",
+  playing:   "▶️ Playing (numbers being called)",
+  completed: "✅ Finished — winner paid",
+  cancelled: "🛑 Interrupted / cancelled"
+};
+const GAME_CANCEL_REASON = {
+  no_winner:       "all numbers were called and nobody won",
+  stale_game:      "the game was stuck (server cleanup after 15 min)",
+  startup_cleanup: "the game server restarted while it was running",
+  orphaned_game:   "the game was left unfinished (server cleanup)",
+  game_cancelled:  "cancelled"
+};
+const GAME_LIST_MAX = 25;   // players listed one by one; the rest are counted
+
+function gameDuration(a, b) {
+  if (!a || !b) return null;
+  const sec = Math.max(0, Math.round((new Date(b) - new Date(a)) / 1000));
+  return sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
+}
+
+function adminGameDetailsView(d, isMain) {
+  const g = d.game;
+  const players = d.players || [];
+  const real = players.filter((p) => !p.is_test);
+  const cardsTotal = players.reduce((t, p) => t + Number(p.cards || 0), 0);
+  const stuck = ["waiting", "selection", "playing"].includes(g.status) && Number(g.age_seconds) > 15 * 60;
+
+  let t = `🎮 <b>Game ${htmlEsc(g.game_code)}</b>  <i>(#${g.id})</i>\n` +
+    `📌 Status: <b>${GAME_STATUS_TEXT[g.status] || htmlEsc(g.status)}</b>\n`;
+  if (stuck) t += `⚠️ <b>Looks stuck:</b> not finished after ${Math.round(Number(g.age_seconds) / 60)} min. The game server cancels and refunds stuck games every 10 min.\n`;
+  t += `🏠 ${htmlEsc(g.room_name || "—")} · 🎯 Stake <b>${histMoney(g.stake_amount)} ETB</b>\n` +
+    `👥 Players: <b>${players.length}</b>` + (players.length !== real.length ? ` (${players.length - real.length} test accounts)` : "") +
+    ` · 🃏 Cartelas: <b>${cardsTotal}</b>\n` +
+    `🔢 Numbers called: <b>${g.called_count}</b>/75\n\n` +
+    `💰 <b>Money</b>\n` +
+    `Pot: <b>${histMoney(g.gross_pot)} ETB</b> · Commission ${Number(g.commission_rate)}%: <b>${histMoney(g.commission_amount)} ETB</b>\n` +
+    `Prize: <b>${histMoney(g.prize_pool)} ETB</b>` + (g.is_split ? " (split between winners)" : "") + `\n\n` +
+    `🕒 <b>Time</b> (Ethiopia)\n` +
+    `Created: ${regShortWhen(g.created_at)}\n` +
+    (g.started_at ? `Started: ${regShortWhen(g.started_at)}\n` : "") +
+    (g.ended_at ? `Ended: ${regShortWhen(g.ended_at)}` + (gameDuration(g.started_at, g.ended_at) ? ` (${gameDuration(g.started_at, g.ended_at)})` : "") + `\n` : "");
+
+  if (d.winners && d.winners.length) {
+    t += `\n🏆 <b>Winner${d.winners.length > 1 ? "s" : ""}</b>\n` +
+      d.winners.map((w) => `• <b>${htmlEsc(w.name || "Unknown")}</b> (ID ${w.user_id}) · cartela ${w.card_id} · <b>${histMoney(w.payout)} ETB</b>`).join("\n") + "\n";
+  }
+
+  // refunds: always for a cancelled game, and for any other game where a refund exists
+  const refundedPlayers = players.filter((p) => Number(p.refunded_cards) > 0);
+  if (g.status === "cancelled" || refundedPlayers.length) {
+    const paid = players.reduce((a, p) => a + Number(p.amount_paid || 0), 0);
+    const back = players.reduce((a, p) => a + Number(p.refunded_amount || 0), 0);
+    const cardsBack = players.reduce((a, p) => a + Number(p.refunded_cards || 0), 0);
+    const missing = players.filter((p) => Number(p.refunded_cards) < Number(p.cards));
+    const reason = (players.find((p) => p.refund_reason) || {}).refund_reason;
+    const when = players.map((p) => p.refunded_at).filter(Boolean).sort().pop();
+    t += `\n💸 <b>Refunds</b>\n` +
+      (reason ? `Reason: ${htmlEsc(GAME_CANCEL_REASON[reason] || reason)}\n` : "") +
+      `Refunded: <b>${histMoney(back)} ETB</b> of ${histMoney(paid)} ETB paid · ${cardsBack}/${cardsTotal} cartelas\n` +
+      (when ? `Refunded at: ${regShortWhen(when)}\n` : "") +
+      (g.status === "cancelled"
+        ? (missing.length ? `⚠️ <b>${missing.length} player(s) NOT fully refunded</b> (marked ⚠️ below)\n` : `✅ Every player was refunded\n`)
+        : "");
+  }
+
+  if (players.length) {
+    const resultOf = (p) => {
+      if (Number(p.cards) > 0 && Number(p.refunded_cards) >= Number(p.cards)) return `↩️ refunded ${histMoney(p.refunded_amount)} ETB`;
+      if (Number(p.refunded_cards) > 0) return `⚠️ partly refunded ${histMoney(p.refunded_amount)} ETB (${p.refunded_cards}/${p.cards} cartelas)`;
+      if (g.status === "cancelled") return "⚠️ NOT refunded";
+      if (Number(p.amount_won) > 0) return `🏆 won ${histMoney(p.amount_won)} ETB`;
+      if (g.status === "completed") return "❌ lost";
+      return "⏳ in game";
+    };
+    t += `\n👥 <b>Players</b>\n`;
+    let shown = 0;
+    for (const [i, p] of players.slice(0, GAME_LIST_MAX).entries()) {
+      if (t.length > 3500) break;   // Telegram allows 4096 characters per message
+      shown++;
+      const ids = (p.card_ids || []).join(", ");
+      t += `${i + 1}. <b>${htmlEsc(p.name || "Unknown")}</b> · ID ${p.user_id}` + (p.is_test ? " · 🤖 test" : "") +
+        (isMain && p.phone && !p.is_test ? ` · <code>${htmlEsc(displayAccountNumber(p.phone))}</code>` : "") + `\n` +
+        `    🃏 ${p.cards} cartela${Number(p.cards) === 1 ? "" : "s"}${ids ? ` (${htmlEsc(ids)})` : ""} · paid ${histMoney(p.amount_paid)} ETB · ${resultOf(p)}` +
+        (p.is_disqualified ? " · 🚫 disqualified" : "") + `\n`;
+    }
+    if (players.length > shown) t += `…and ${players.length - shown} more player(s).\n`;
+  } else {
+    t += `\n👥 No players in this game.\n`;
+  }
+  return t;
+}
+
+function gameDetailsKeyboard(gameId) {
+  const kb = [];
+  if (gameId) kb.push([{ text: "🔄 Refresh", callback_data: `admin_gd_${gameId}` }]);
+  kb.push([{ text: "🎮 Another game", callback_data: "admin_game_lookup" }]);
+  kb.push([{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }, { text: "🏠 Home", callback_data: "admin_home" }]);
+  return { inline_keyboard: kb };
+}
+
+async function sendGameDetails(ctx, admin, input, mode) {
+  const d = await db.getAdminGameDetails(input);
+  if (!d) {
+    await respond(mode, ctx,
+      `🔎 No game found for <code>${htmlEsc(String(input).slice(0, 40))}</code>.\n\nSend another game ID, or go back.`,
+      { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(null) });
+    return false;
+  }
+  await respond(mode, ctx, adminGameDetailsView(d, admin.admin_role === "main"),
+    { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(d.game.id) });
+  return true;
+}
+
+bot.callbackQuery("admin_game_lookup", async (ctx) => {
+  try {
+    await answerCallback(ctx);
+    const admin = await getCurrentAdminPermission(ctx, "statistics");
+    if (!admin) return;
+    clearPendingState(ctx.from.id);
+    pendingGameLookup.set(ctx.from.id, Date.now() + 10 * 60 * 1000);
+    await respond("edit", ctx,
+      "🎮 <b>Game details</b>\n\nSend the <b>game ID</b> (the code players see, for example <code>AB12CD</code>, or the game number).",
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }]] } });
+  } catch (err) {
+    console.error("admin_game_lookup error:", err);
+    await respond("reply", ctx, "❌ Could not open game details.");
+  }
+});
+
+// the admin's answer: one game ID. Stays waiting after "not found" so another ID can be sent straight away.
+async function gameLookupTextHook(ctx, telegramId, text) {
+  const exp = pendingGameLookup.get(telegramId);
+  if (!exp) return false;
+  if (Date.now() > exp || text.startsWith("/")) { pendingGameLookup.delete(telegramId); return false; }
+  const admin = await getCurrentAdmin(ctx);
+  if (!admin || !["main", "statistics"].includes(admin.admin_role)) { pendingGameLookup.delete(telegramId); return false; }
+  try {
+    const found = await sendGameDetails(ctx, admin, text, "reply");
+    if (found) pendingGameLookup.delete(telegramId);   // found: done ("🎮 Another game" asks again); not found: send another ID
+  } catch (err) {
+    console.error("game lookup error:", err);
+    await respond("reply", ctx, "❌ Could not load that game. Try again.");
+  }
+  return true;
+}
+
+bot.callbackQuery(/^admin_gd_(\d+)$/, async (ctx) => {
+  try {
+    await answerCallback(ctx);
+    const admin = await getCurrentAdminPermission(ctx, "statistics");
+    if (!admin) return;
+    await sendGameDetails(ctx, admin, Number(ctx.match[1]), "edit");   // a number = the game's id (not a code)
+  } catch (err) {
+    console.error("admin_gd error:", err);
+    await respond("reply", ctx, "❌ Could not load that game.");
   }
 });
 
@@ -10509,6 +10677,7 @@ bot.on(
         ).trim();
 
       if (await nameChangeTextHook(ctx, telegramId, text)) return;   // Statistics > tap name > new name
+      if (await gameLookupTextHook(ctx, telegramId, text)) return;          // Statistics > 🎮 Game details > game ID
       if (await removedAccountSearchHook(ctx, telegramId, text)) return;
       if (await refLookup.textHook(ctx, telegramId, text)) return;
       if (await depositAmountTextHook(ctx, telegramId, text)) return;
