@@ -4057,6 +4057,20 @@ const GAME_CANCEL_REASON = {
 };
 const GAME_PLAYERS_PAGE = 5;    // players per page (⬅️ Previous / Next ➡️)
 
+// The numbers of a game in the order they were CALLED. bingo_games.called_numbers is saved sorted (end_bingo_game sorts it),
+// so the order comes from fairness_order (the whole draw order fixed before the game; number k was the k-th call).
+// Returns { nums, ordered }: ordered = false when the draw order is missing or does not match (then the list is sorted).
+function gameCallOrder(g) {
+  const called = (g.called_numbers || []).map(Number);
+  const order = Array.isArray(g.fairness_order) ? g.fairness_order.map(Number) : [];
+  if (called.length && order.length >= called.length) {
+    const first = order.slice(0, called.length);
+    const set = new Set(called);
+    if (first.every((n) => set.has(n)) && new Set(first).size === set.size) return { nums: first, ordered: true };
+  }
+  return { nums: called.slice().sort((a, b) => a - b), ordered: false };
+}
+
 // 75-ball bingo letter of a number: B 1–15, I 16–30, N 31–45, G 46–60, O 61–75
 function bingoLetter(n) { return "BINGO"[Math.min(4, Math.max(0, Math.floor((Number(n) - 1) / 15)))]; }
 
@@ -4081,7 +4095,9 @@ function adminGameDetailsView(d, isMain, page = 1) {
     ` · 🃏 Cartelas: <b>${cardsTotal}</b>\n` +
     `🔢 Numbers called: <b>${g.called_count}</b>/75\n` +
     ((g.called_numbers || []).length
-      ? `<i>In call order:</i> ${g.called_numbers.map((n) => bingoLetter(n) + n).join(" ")}\n\n`
+      ? (() => { const co = gameCallOrder(g);
+          return `<i>${co.ordered ? "In call order" : "Sorted (the call order was not saved for this game)"}:</i> ` +
+            co.nums.map((n) => bingoLetter(n) + n).join(" ") + `\n\n`; })()
       : `\n`) +
     `💰 <b>Money</b>\n` +
     `Pot: <b>${histMoney(g.gross_pot)} ETB</b> · Commission ${Number(g.commission_rate)}%: <b>${histMoney(g.commission_amount)} ETB</b>\n` +
@@ -4250,16 +4266,17 @@ function winningLines(nums, called) {
 
 function winnerCardsView(d, isMain, page) {
   const g = d.game;
-  const called = (g.called_numbers || []).map(Number);
+  const co = gameCallOrder(g);
+  const called = co.nums;
   const winners = d.winners || [];
   const pages = Math.max(1, Math.ceil(winners.length / WIN_CARDS_PAGE));
   const pg = Math.min(Math.max(1, Number(page) || 1), pages);
 
   let t = `🏆 <b>Winner cartela — game ${htmlEsc(g.game_code)}</b>  <i>(#${g.id})</i>\n` +
     `📌 Status: <b>${GAME_STATUS_TEXT[g.status] || htmlEsc(g.status)}</b> · 🎯 Stake ${histMoney(g.stake_amount)} ETB\n` +
-    `🔢 Called numbers (<b>${called.length}</b>, in call order):\n` +
+    `🔢 Called numbers (<b>${called.length}</b>, ${co.ordered ? "in call order" : "sorted: the call order was not saved for this game"}):\n` +
     (called.length ? called.map((n) => bingoLetter(n) + n).join(" ") : "none") + `\n` +
-    (called.length ? `🎯 Last number called: <b>${bingoLetter(called[called.length - 1])}${called[called.length - 1]}</b>\n` : "");
+    (called.length && co.ordered ? `🎯 Winning (last) number: <b>${bingoLetter(called[called.length - 1])}${called[called.length - 1]}</b> · call #${called.length}\n` : "");
 
   if (!winners.length) {
     t += `\n` + (g.status === "cancelled"

@@ -804,6 +804,9 @@ async function adminFindGame(input) {
       `SELECT g.id, g.game_code, g.status, g.stake_id, g.stake_amount, g.commission_rate, g.gross_pot, g.commission_amount,
               g.prize_pool, g.card_count, g.max_cards_per_player, g.is_split,
               COALESCE(array_length(g.called_numbers, 1), 0)::int AS called_count, g.called_numbers,
+              -- end_bingo_game() stores called_numbers SORTED; the real call order is the fairness order (read this way
+              -- so it works where fairness.sql was never run)
+              to_jsonb(g) -> 'fairness_order' AS fairness_order,
               g.selection_started_at, g.started_at, g.ended_at, g.created_at,
               r.name AS room_name, s.name AS stake_name,
               EXTRACT(EPOCH FROM (now() - COALESCE(g.started_at, g.selection_started_at, g.created_at)))::int AS age_seconds
