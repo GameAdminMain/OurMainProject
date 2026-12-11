@@ -794,6 +794,31 @@ function ensureAdminAlertSchema() {
   return adminAlertSchemaReady;
 }
 
+// one game for the admin screens: by its code (what players see) or its number; a JS number = the id only
+async function adminFindGame(input) {
+    const byIdOnly = typeof input === "number";   // the 🔄 Refresh button passes the game's id
+    const raw = String(input ?? "").trim().replace(/^#/, "");
+    if (!raw || raw.length > 40) return null;
+    const asId = /^\d{1,12}$/.test(raw) ? Number(raw) : null;
+    const { rows: g } = await pool.query(
+      `SELECT g.id, g.game_code, g.status, g.stake_id, g.stake_amount, g.commission_rate, g.gross_pot, g.commission_amount,
+              g.prize_pool, g.card_count, g.max_cards_per_player, g.is_split,
+              COALESCE(array_length(g.called_numbers, 1), 0)::int AS called_count, g.called_numbers,
+              g.selection_started_at, g.started_at, g.ended_at, g.created_at,
+              r.name AS room_name, s.name AS stake_name,
+              EXTRACT(EPOCH FROM (now() - COALESCE(g.started_at, g.selection_started_at, g.created_at)))::int AS age_seconds
+         FROM bingo_games g
+         LEFT JOIN bingo_rooms r ON r.id = g.room_id
+         LEFT JOIN bingo_stakes s ON s.id = g.stake_id
+        WHERE (NOT $3::boolean AND UPPER(g.game_code) = UPPER($1)) OR ($2::bigint IS NOT NULL AND g.id = $2::bigint)
+        ORDER BY (UPPER(g.game_code) = UPPER($1)) DESC
+        LIMIT 1`,
+      [raw, asId, byIdOnly]
+    );
+    if (!g.length) return null;
+    return g[0];
+}
+
 // users.last_seen writes are throttled (telegramId -> ms of the last write)
 const lastSeenTouched = new Map();
 const LAST_SEEN_TOUCH_MS = 60 * 1000;
@@ -1390,27 +1415,8 @@ async getActiveStakes() {
   // Returns null when no game matches. Players: everyone in the game with cartelas, paid, won and refund state
   // (refunds = financial_transactions type 'refund' that reverse the cartela's stake, written by cancel_bingo_game()).
   async getAdminGameDetails(input) {
-    const byIdOnly = typeof input === "number";   // the 🔄 Refresh button passes the game's id
-    const raw = String(input ?? "").trim().replace(/^#/, "");
-    if (!raw || raw.length > 40) return null;
-    const asId = /^\d{1,12}$/.test(raw) ? Number(raw) : null;
-    const { rows: g } = await pool.query(
-      `SELECT g.id, g.game_code, g.status, g.stake_id, g.stake_amount, g.commission_rate, g.gross_pot, g.commission_amount,
-              g.prize_pool, g.card_count, g.max_cards_per_player, g.is_split,
-              COALESCE(array_length(g.called_numbers, 1), 0)::int AS called_count, g.called_numbers,
-              g.selection_started_at, g.started_at, g.ended_at, g.created_at,
-              r.name AS room_name, s.name AS stake_name,
-              EXTRACT(EPOCH FROM (now() - COALESCE(g.started_at, g.selection_started_at, g.created_at)))::int AS age_seconds
-         FROM bingo_games g
-         LEFT JOIN bingo_rooms r ON r.id = g.room_id
-         LEFT JOIN bingo_stakes s ON s.id = g.stake_id
-        WHERE (NOT $3::boolean AND UPPER(g.game_code) = UPPER($1)) OR ($2::bigint IS NOT NULL AND g.id = $2::bigint)
-        ORDER BY (UPPER(g.game_code) = UPPER($1)) DESC
-        LIMIT 1`,
-      [raw, asId, byIdOnly]
-    );
-    if (!g.length) return null;
-    const game = g[0];
+    const game = await adminFindGame(input);
+    if (!game) return null;
 
     const { rows: players } = await pool.query(
       `WITH cards AS (
@@ -1452,6 +1458,26 @@ async getActiveStakes() {
       [game.id]
     );
     return { game, players, winners };
+  },
+
+  // ---------- admin Statistics -> 🏆 Winner cartela: every winning cartela of a game with its 25 numbers and owner ----------
+  async getAdminGameWinnerCards(input) {
+    const game = await adminFindGame(input);
+    if (!game) return null;
+    const { rows: winners } = await pool.query(
+      `SELECT w.id, w.card_id, w.payout, w.created_at, w.user_id,
+              u.name, u.phone, u.telegram_id::text AS telegram_id,
+              to_jsonb(u) ->> 'telegram_username' AS telegram_username,
+              (SELECT pc.card_data FROM bingo_participant_cards pc
+                WHERE pc.participant_id = w.participant_id AND pc.card_id = w.card_id
+                ORDER BY pc.id LIMIT 1) AS card_data
+         FROM bingo_winners w
+         JOIN users u ON u.id = w.user_id
+        WHERE w.game_id = $1
+        ORDER BY w.id`,
+      [game.id]
+    );
+    return { game, winners };
   },
 
   // when ONE user was last online: the newest of users.last_seen (bot / game app), the last game joined and the last

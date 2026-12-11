@@ -255,7 +255,7 @@ const pendingAdminRoleSearch = new Map();
 const pendingBroadcastRecipient = new Map();
 const pendingTransfer = {};
 const pendingRemovedAccountSearch = new Map(); // admin telegramId -> expiry (ms)
-const pendingGameLookup = new Map();           // admin telegramId -> expiry (ms): waiting for a game ID (Statistics > 🎮 Game details)
+const pendingGameLookup = new Map();           // admin telegramId -> { exp (ms), kind: "details" | "winner" }: waiting for a game ID (Statistics)
 const pendingNameChange = new Map();           // player telegramId -> expiry (ms): waiting for the new name (Statistics > tap name)
 
 // ============================================================
@@ -3968,7 +3968,7 @@ async function showAdminStatisticsMenu(ctx, admin) {
     [{ text: "🏆 Top Depositors & Withdrawers", callback_data: "admin_top_d_all" }],
     [{ text: "👥 Registered Users", callback_data: "admin_reg_users_1" }],
     [{ text: "🧾 Deposit & Withdrawal Status", callback_data: "admin_dw_table_stats" }],
-    [{ text: "🎮 Game details", callback_data: "admin_game_lookup" }]
+    [{ text: "🎮 Game details", callback_data: "admin_game_lookup" }, { text: "🏆 Winner cartela", callback_data: "admin_win_lookup" }]
   ];
   let text = "📊 *STATISTICS*\n\nChoose the type of statistics you want to view:";
   if (isMain) {
@@ -4141,7 +4141,7 @@ function adminGameDetailsView(d, isMain, page = 1) {
   return t;
 }
 
-function gameDetailsKeyboard(gameId, page = 1, playerCount = 0) {
+function gameDetailsKeyboard(gameId, page = 1, playerCount = 0, hasWinners = false) {
   const kb = [];
   const pages = Math.max(1, Math.ceil(playerCount / GAME_PLAYERS_PAGE));
   const nav = [];
@@ -4149,6 +4149,7 @@ function gameDetailsKeyboard(gameId, page = 1, playerCount = 0) {
   if (gameId && page < pages) nav.push({ text: "Next ➡️", callback_data: `admin_gd_${gameId}_${page + 1}` });
   if (nav.length) kb.push(nav);
   if (gameId) kb.push([{ text: "🔄 Refresh", callback_data: `admin_gd_${gameId}_${page}` }]);
+  if (gameId && hasWinners) kb.push([{ text: "🏆 Winner cartela", callback_data: `admin_wc_${gameId}_1` }]);
   kb.push([{ text: "🎮 Another game", callback_data: "admin_game_lookup" }]);
   kb.push([{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }, { text: "🏠 Home", callback_data: "admin_home" }]);
   return { inline_keyboard: kb };
@@ -4165,7 +4166,7 @@ async function sendGameDetails(ctx, admin, input, mode, page = 1) {
   const pages = Math.max(1, Math.ceil(d.players.length / GAME_PLAYERS_PAGE));
   const pg = Math.min(Math.max(1, Number(page) || 1), pages);
   await respond(mode, ctx, adminGameDetailsView(d, admin.admin_role === "main", pg),
-    { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(d.game.id, pg, d.players.length) });
+    { parse_mode: "HTML", reply_markup: gameDetailsKeyboard(d.game.id, pg, d.players.length, (d.winners || []).length > 0) });
   return true;
 }
 
@@ -4175,7 +4176,7 @@ bot.callbackQuery("admin_game_lookup", async (ctx) => {
     const admin = await getCurrentAdminPermission(ctx, "statistics");
     if (!admin) return;
     clearPendingState(ctx.from.id);
-    pendingGameLookup.set(ctx.from.id, Date.now() + 10 * 60 * 1000);
+    pendingGameLookup.set(ctx.from.id, { exp: Date.now() + 10 * 60 * 1000, kind: "details" });
     await respond("edit", ctx,
       "🎮 <b>Game details</b>\n\nSend the <b>game ID</b> (the code players see, for example <code>AB12CD</code>, or the game number).",
       { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }]] } });
@@ -4187,13 +4188,15 @@ bot.callbackQuery("admin_game_lookup", async (ctx) => {
 
 // the admin's answer: one game ID. Stays waiting after "not found" so another ID can be sent straight away.
 async function gameLookupTextHook(ctx, telegramId, text) {
-  const exp = pendingGameLookup.get(telegramId);
-  if (!exp) return false;
-  if (Date.now() > exp || text.startsWith("/")) { pendingGameLookup.delete(telegramId); return false; }
+  const wait = pendingGameLookup.get(telegramId);
+  if (!wait) return false;
+  if (Date.now() > wait.exp || text.startsWith("/")) { pendingGameLookup.delete(telegramId); return false; }
   const admin = await getCurrentAdmin(ctx);
   if (!admin || !["main", "statistics"].includes(admin.admin_role)) { pendingGameLookup.delete(telegramId); return false; }
   try {
-    const found = await sendGameDetails(ctx, admin, text, "reply");
+    const found = wait.kind === "winner"
+      ? await sendWinnerCards(ctx, admin, text, "reply")
+      : await sendGameDetails(ctx, admin, text, "reply");
     if (found) pendingGameLookup.delete(telegramId);   // found: done ("🎮 Another game" asks again); not found: send another ID
   } catch (err) {
     console.error("game lookup error:", err);
@@ -4211,6 +4214,134 @@ bot.callbackQuery(/^admin_gd_(\d+)(?:_(\d+))?$/, async (ctx) => {
   } catch (err) {
     console.error("admin_gd error:", err);
     await respond("reply", ctx, "❌ Could not load that game.");
+  }
+});
+
+// ============================================================
+// ADMIN: 🏆 WINNER CARTELA (statistics menu) — the admin sends a game ID and sees the called numbers and every winning
+// cartela drawn as a 5×5 grid ([n] = called), with the cartela number, the winning line and who owns it.
+// callbacks: admin_win_lookup (ask for the ID), admin_wc_<game id>_<page> (3 cartelas per page, 🔄 Refresh)
+// ============================================================
+const WIN_CARDS_PAGE = 3;
+const WIN_PATTERNS = [
+  ["Row 1", [0, 1, 2, 3, 4]], ["Row 2", [5, 6, 7, 8, 9]], ["Row 3", [10, 11, 12, 13, 14]], ["Row 4", [15, 16, 17, 18, 19]], ["Row 5", [20, 21, 22, 23, 24]],
+  ["Column B", [0, 5, 10, 15, 20]], ["Column I", [1, 6, 11, 16, 21]], ["Column N", [2, 7, 12, 17, 22]], ["Column G", [3, 8, 13, 18, 23]], ["Column O", [4, 9, 14, 19, 24]],
+  ["Diagonal ↘", [0, 6, 12, 18, 24]], ["Diagonal ↙", [4, 8, 12, 16, 20]], ["Four corners", [0, 4, 20, 24]]
+];
+
+// the cartela as monospace text: [12] = called, FREE = centre
+function cartelaGrid(nums, called) {
+  const cs = new Set(called || []);
+  const cell = (n, i) => {
+    if (i === 12) return "FREE";
+    const v = String(n).padStart(2, " ");
+    return cs.has(Number(n)) ? `[${v}]` : ` ${v} `;
+  };
+  let out = "  B    I    N    G    O\n";
+  for (let r = 0; r < 5; r++) out += nums.slice(r * 5, r * 5 + 5).map((n, c) => cell(n, r * 5 + c)).join(" ") + "\n";
+  return out;
+}
+
+function winningLines(nums, called) {
+  const cs = new Set(called || []);
+  const hit = (i) => i === 12 || cs.has(Number(nums[i]));
+  return WIN_PATTERNS.filter(([, p]) => p.every(hit)).map(([name]) => name);
+}
+
+function winnerCardsView(d, isMain, page) {
+  const g = d.game;
+  const called = (g.called_numbers || []).map(Number);
+  const winners = d.winners || [];
+  const pages = Math.max(1, Math.ceil(winners.length / WIN_CARDS_PAGE));
+  const pg = Math.min(Math.max(1, Number(page) || 1), pages);
+
+  let t = `🏆 <b>Winner cartela — game ${htmlEsc(g.game_code)}</b>  <i>(#${g.id})</i>\n` +
+    `📌 Status: <b>${GAME_STATUS_TEXT[g.status] || htmlEsc(g.status)}</b> · 🎯 Stake ${histMoney(g.stake_amount)} ETB\n` +
+    `🔢 Called numbers (<b>${called.length}</b>, in call order):\n` +
+    (called.length ? called.map((n) => bingoLetter(n) + n).join(" ") : "none") + `\n` +
+    (called.length ? `🎯 Last number called: <b>${bingoLetter(called[called.length - 1])}${called[called.length - 1]}</b>\n` : "");
+
+  if (!winners.length) {
+    t += `\n` + (g.status === "cancelled"
+      ? "🛑 This game has <b>no winner</b>: it was interrupted / cancelled (see 🎮 Game details for the refunds)."
+      : g.status === "completed"
+        ? "ℹ️ No winning cartela is stored for this game."
+        : "⏳ This game is not finished yet, there is no winner.");
+    return { text: t, page: pg, pages };
+  }
+
+  t += `\n🏆 Winning cartelas: <b>${winners.length}</b>` + (winners.length > WIN_CARDS_PAGE ? ` · page <b>${pg}/${pages}</b>` : "") + `\n`;
+  const from = (pg - 1) * WIN_CARDS_PAGE;
+  winners.slice(from, from + WIN_CARDS_PAGE).forEach((w, k) => {
+    const nums = Array.isArray(w.card_data?.numbers) ? w.card_data.numbers.map(Number) : [];
+    t += `\n<b>${from + k + 1}. Cartela #${w.card_id}</b> · 💰 <b>${histMoney(w.payout)} ETB</b>\n` +
+      `👤 Owner: <b>${htmlEsc(w.name || "Unknown")}</b> · ID ${w.user_id}` +
+      (w.telegram_username ? ` · @${htmlEsc(w.telegram_username)}` : "") +
+      (isMain && w.phone ? ` · <code>${htmlEsc(displayAccountNumber(w.phone))}</code>` : "") + `\n`;
+    if (nums.length === 25) {
+      const lines = winningLines(nums, called);
+      t += `<pre>${htmlEsc(cartelaGrid(nums, called))}</pre>` +
+        `✅ Winning line: <b>${lines.length ? htmlEsc(lines.join(", ")) : "—"}</b>\n`;
+    } else {
+      t += `⚠️ The numbers of this cartela were not stored with the game.\n`;
+    }
+  });
+  t += `\n<i>[n] = called number · FREE = free centre</i>`;
+  return { text: t, page: pg, pages };
+}
+
+function winnerCardsKeyboard(gameId, page, pages) {
+  const kb = [];
+  if (gameId) {
+    const nav = [];
+    if (page > 1) nav.push({ text: "⬅️ Previous", callback_data: `admin_wc_${gameId}_${page - 1}` });
+    if (page < pages) nav.push({ text: "Next ➡️", callback_data: `admin_wc_${gameId}_${page + 1}` });
+    if (nav.length) kb.push(nav);
+    kb.push([{ text: "🔄 Refresh", callback_data: `admin_wc_${gameId}_${page}` }, { text: "🎮 Game details", callback_data: `admin_gd_${gameId}_1` }]);
+  }
+  kb.push([{ text: "🏆 Another game", callback_data: "admin_win_lookup" }]);
+  kb.push([{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }, { text: "🏠 Home", callback_data: "admin_home" }]);
+  return { inline_keyboard: kb };
+}
+
+async function sendWinnerCards(ctx, admin, input, mode, page = 1) {
+  const d = await db.getAdminGameWinnerCards(input);
+  if (!d) {
+    await respond(mode, ctx,
+      `🔎 No game found for <code>${htmlEsc(String(input).slice(0, 40))}</code>.\n\nSend another game ID, or go back.`,
+      { parse_mode: "HTML", reply_markup: winnerCardsKeyboard(null) });
+    return false;
+  }
+  const v = winnerCardsView(d, admin.admin_role === "main", page);
+  await respond(mode, ctx, v.text, { parse_mode: "HTML", reply_markup: winnerCardsKeyboard(d.game.id, v.page, v.pages) });
+  return true;
+}
+
+bot.callbackQuery("admin_win_lookup", async (ctx) => {
+  try {
+    await answerCallback(ctx);
+    const admin = await getCurrentAdminPermission(ctx, "statistics");
+    if (!admin) return;
+    clearPendingState(ctx.from.id);
+    pendingGameLookup.set(ctx.from.id, { exp: Date.now() + 10 * 60 * 1000, kind: "winner" });
+    await respond("edit", ctx,
+      "🏆 <b>Winner cartela</b>\n\nSend the <b>game ID</b> (the code players see, for example <code>AB12CD</code>, or the game number).",
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "⬅️ Statistics", callback_data: "admin_statistics_menu" }]] } });
+  } catch (err) {
+    console.error("admin_win_lookup error:", err);
+    await respond("reply", ctx, "❌ Could not open winner cartela.");
+  }
+});
+
+bot.callbackQuery(/^admin_wc_(\d+)_(\d+)$/, async (ctx) => {
+  try {
+    await answerCallback(ctx);
+    const admin = await getCurrentAdminPermission(ctx, "statistics");
+    if (!admin) return;
+    await sendWinnerCards(ctx, admin, Number(ctx.match[1]), "edit", Number(ctx.match[2]) || 1);
+  } catch (err) {
+    console.error("admin_wc error:", err);
+    await respond("reply", ctx, "❌ Could not load the winner cartela.");
   }
 });
 
