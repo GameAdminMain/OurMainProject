@@ -4071,6 +4071,7 @@ bot.callbackQuery(/^admin_reg_users_(\d+)$/, async (ctx) => {
           `<b>${start + i + 1}. ${htmlEsc(u.name || "Unknown")}</b>\n` +
           `    🆔 ID: <code>${u.id}</code> · TG: <code>${htmlEsc(u.telegram_id)}</code>\n` +
           `    📱 <code>${htmlEsc(displayAccountNumber(u.phone) || "N/A")}</code>\n` +
+          `    🔗 Username: ${u.telegram_username ? "@" + htmlEsc(u.telegram_username) : "none"}\n` +
           moneyLines(u, "    ") +
           `    ${status(u)}\n` +
           `    📅 Reg: ${regShortWhen(u.created_at)}\n` +

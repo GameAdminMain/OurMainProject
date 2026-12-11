@@ -2245,6 +2245,7 @@ async registerUser(telegramId, name, phone, telegramUsername = null) {
       `
       ${MONEY},
              u.id, u.name, u.phone, u.telegram_id, u.is_active, u.is_blocked, u.created_at,
+             to_jsonb(u) ->> 'telegram_username' AS telegram_username,   -- read this way so it works before the column exists
              -- last online: same rule as the admin user card (getAdminUserLastActivity)
              GREATEST(
                u.last_seen,
