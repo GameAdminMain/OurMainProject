@@ -191,7 +191,7 @@ function frSystemScreen(status, alerts = {}) {
       `${onOff("deposit")}  📥 Deposits → main + deposit admins\n` +
       `_automatic deposit received, manual deposit requested_\n` +
       `${onOff("withdrawal")}  📤 Withdrawals → main + withdrawal admins\n` +
-      `_manual withdrawal requested (automatic ones always send "SEND THIS WITHDRAWAL NOW")_`,
+      `_automatic withdrawal approved (SEND THIS WITHDRAWAL NOW), manual withdrawal requested_`,
     reply_markup: {
       inline_keyboard: [
         [btn("d"), btn("w")],
@@ -9959,8 +9959,8 @@ function rejectReasonKeyboard(id) {
 // ============================================================
 // ADMIN ALERTS (deposit / withdrawal / new user), each switched ON/OFF by the main admin:
 //   📥 deposit alerts    (Money Controls) -> main + deposit admins:    automatic deposit credited, manual deposit requested
-//   📤 withdrawal alerts (Money Controls) -> main + withdrawal admins: manual withdrawal requested
-//      (an automatic withdrawal always sends "SEND THIS WITHDRAWAL NOW" to the same admins, the alerts switch does not mute it)
+//   📤 withdrawal alerts (Money Controls) -> main + withdrawal admins: manual withdrawal requested, automatic withdrawal
+//      approved ("SEND THIS WITHDRAWAL NOW"), automatic approval failed (waiting in Pending). OFF = none of these.
 //   👤 new user alerts   (Statistics)     -> main + statistics admins: a new player registered
 // Test accounts (Telegram ids 1–300) never trigger an alert. Alerts are sent in the background, the player never waits.
 // Two bots run this file (BOT_TOKEN, BOT_TOKEN2): an alert goes out through the bot that saw the event; if the admin never
@@ -10094,9 +10094,12 @@ function alertNewUser(telegramId, user, telegramUsername) {
   );
 }
 
-// a withdrawal was approved by the bot (approved = auto) or could not be (left in Pending): tell the withdrawal admins
-async function notifyWithdrawalApprovers(text) {
+// a withdrawal was approved by the bot (approved = auto) or could not be (left in Pending): tell the withdrawal admins.
+// Only when 📤 withdrawal alerts are ON (Money Controls), never for test accounts (TG ids 1–300).
+async function notifyWithdrawalApprovers(text, telegramId) {
   try {
+    if (isTestTelegramId(telegramId)) return;
+    if ((await getAdminAlertSettingsSafe()).withdrawal !== true) return;
     const ids = await db.getWithdrawalApproverTelegramIds();
     const reply_markup = { inline_keyboard: [[{ text: "⏳ Pending", callback_data: "admin_pending" }]] };
     for (const id of ids) {
@@ -10132,7 +10135,8 @@ async function handleNewWithdrawalApproval(created) {
       `📱 Send to: \`${displayAccountNumber(r.account_number)}\`\n` +
       `👤 Account name: *${mdEsc(r.account_name || "—")}*\n\n` +
       `💳 Pay from: \`${displayAccountNumber(r.payment_account_number)}\` ${mdEsc(r.payment_account_name || "")}\n` +
-      `💰 Account balance after: *${r.payment_account_balance_after} ETB*`
+      `💰 Account balance after: *${r.payment_account_balance_after} ETB*`,
+      r.telegram_id
     );
     return true;
   }
@@ -10147,7 +10151,8 @@ async function handleNewWithdrawalApproval(created) {
       `🆔 #${created.withdrawal_id}\n` +
       `👤 Player: *${mdEsc(created.user_name || "Unknown")}*\n` +
       `💰 Amount: *${created.amount} ETB*\n\n` +
-      `ℹ️ Not approved automatically: ${mdEsc(why)}.`
+      `ℹ️ Not approved automatically: ${mdEsc(why)}.`,
+      created.telegram_id
     );
   }
   return false;
