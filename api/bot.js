@@ -10320,14 +10320,28 @@ function getOtherBotApi() {
   return otherBotApi;
 }
 
-// send an alert to one admin; when this bot cannot write to them (never started it / blocked it) try the other bot
+// a failure that is the connection to Telegram (not an answer from Telegram): worth trying again
+function isNetworkError(e) {
+  return !!e && (e.name === "HttpError" || /Network request for .* failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|fetch failed/i.test(tgErrorText(e) + " " + String(e.error?.message || "")));
+}
+
+// send an alert to one admin. A network error is retried (after 2 s and 5 s); when this bot still cannot reach the admin
+// (network, never started it, blocked it ...) the other bot is tried once.
 async function sendAdminAlert(chatId, text, extra = {}) {
   try {
-    return await respond("send", chatId, text, extra);
+    for (let attempt = 1; ; attempt++) {
+      try { return await respond("send", chatId, text, extra); }
+      catch (e) {
+        if (attempt >= 3 || !isNetworkError(e)) throw e;
+        console.warn(`[alerts] network error sending to admin ${chatId} (attempt ${attempt}/3), retrying`);
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 2000 : 5000));
+      }
+    }
   } catch (e) {
     const d = tgErrorText(e);
-    const other = /chat not found|bot was blocked|can't initiate|user is deactivated|Forbidden/i.test(d) ? getOtherBotApi() : null;
+    const other = getOtherBotApi();   // whatever stopped this bot (never opened, blocked, network ...), try the other bot once
     if (!other) throw e;
+    console.warn(`[alerts] admin ${chatId} not reachable through this bot (${d}), trying the other bot`);
     try { return await other.sendMessage(chatId, text, extra); }
     catch (e2) {
       if (/can't parse entities/i.test(tgErrorText(e2)) && extra.parse_mode) {
@@ -10345,13 +10359,15 @@ function sendAdminAlerts(key, telegramId, text, extra = {}) {
   if (isTestTelegramId(telegramId)) return Promise.resolve();
   return (async () => {
     const settings = await getAdminAlertSettingsSafe();
-    if (settings[key] !== true) return;
+    if (settings[key] !== true) { console.log(`[alerts] ${key} alert for TG ${telegramId} not sent: switch is OFF`); return; }
     const admins = await db.getAdminAlertRecipients(key);
+    let ok = 0;
     for (const { telegramId: id, role } of admins) {
       const body = typeof text === "function" ? text(role) : text;
-      try { await sendAdminAlert(id, body, { parse_mode: "Markdown", ...extra }); }
-      catch (e) { console.warn(`${key} alert to admin ${id} failed:`, tgErrorText(e)); }
+      try { await sendAdminAlert(id, body, { parse_mode: "Markdown", ...extra }); ok++; }
+      catch (e) { console.warn(`[alerts] ${key} alert to admin ${id} failed:`, tgErrorText(e)); }
     }
+    console.log(`[alerts] ${key} alert for TG ${telegramId}: sent to ${ok}/${admins.length} admin(s)`);
   })().catch((err) => console.error(`${key} alert error:`, err));
 }
 
